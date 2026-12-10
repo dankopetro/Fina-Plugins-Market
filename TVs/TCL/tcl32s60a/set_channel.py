@@ -180,9 +180,11 @@ def change_channel(ip: str, channel_number: str) -> None:
         return
 
     try:
-        cmd: List[str] = ["adb", "-s", f"{ip}:5555", "shell", "input", "keyevent"] + keycodes
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4) # type: ignore
-        time.sleep(0.1)
+        subprocess.run(["adb", "connect", f"{ip}:5555"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2) # type: ignore
+        for kc in keycodes:
+            send_adb_key(ip, kc)
+            time.sleep(0.08)
+        time.sleep(0.15)
         send_adb_key(ip, "66")  # KEYCODE_ENTER
         print("✅ Canal enviado con éxito.")
     except Exception as e:

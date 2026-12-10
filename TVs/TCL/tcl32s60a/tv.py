@@ -208,8 +208,13 @@ class TVPlugin:
             return self._run_script(target, "tv_off", ["--ip", target_ip])
         elif intent_name == "tv_set_channel":
             import re
-            match = re.search(r'(?:canal|el)\s+(\w+)', command.lower())
-            channel: str = match.group(1) if match else command.split()[-1]
+            cmd_l = command.lower().strip()
+            match = re.search(r'\bcanal\s+(.+)$', cmd_l)
+            if match:
+                channel: str = match.group(1).strip()
+            else:
+                nums = re.findall(r'\d+(?:[.,-]\d+)?', cmd_l)
+                channel = nums[0] if nums else (cmd_l.split()[-1] if cmd_l else "")
             return self._run_script(target, "set_channel", ["--ip", target_ip, "--channel", channel])
         elif intent_name == "tv_set_input":
             script_name: str = "set_input_deco" if any(x in command.lower() for x in ["deco", "hdmi"]) else "tv_input"
