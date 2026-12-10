@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional, Any, List, Dict, Tuple
 
 # Configuración Base
-CHECK_INTERVAL: float = 3.0
+CHECK_INTERVAL: float = 1.5
 VIRTUAL_SINK_NAME: str = "FinaVoice"
 # Configurar logging profesional INMEDIATO
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
@@ -53,7 +53,7 @@ def get_config_dir() -> str:
     """Obtiene el directorio de configuración de Fina siguiendo estándares XDG"""
     xdg_config = os.environ.get("XDG_CONFIG_HOME")
     if xdg_config:
-        return str(xdg_config)
+        return str(Path(xdg_config) / "Fina")
     return str(Path.home() / ".config" / "Fina")
 
 def find_project_root() -> Optional[str]:
@@ -75,6 +75,7 @@ def find_script(script_rel_path: str) -> Optional[str]:
         os.path.join(script_dir, script_rel_path),
         os.path.join(script_dir, "../../..", script_rel_path),
         os.path.join(user_home, "Descargas/Fina-Ergen", script_rel_path),
+        os.path.join("/usr/lib/fina-ergen/_up_", script_rel_path),
         os.path.join("/usr/lib/fina-ergen", script_rel_path),
         os.path.join(os.getcwd(), script_rel_path)
     ]
@@ -162,13 +163,21 @@ def is_device_online(ip: str) -> bool:
         return False
 
 def speak_local(text: str) -> None:
-    """Feedback de voz local (intenta usar Fina, fallback a print)"""
+    """Feedback de voz local usando utils.py del proyecto o sistema"""
     logger.info(f"🗣️ Notificación: {text}")
     try:
-        from utils import speak # type: ignore
-        speak(text)
-    except ImportError:
-        print(f"(LOG) {text}")
+        utils_path = find_script("utils.py")
+        if utils_path:
+            subprocess.Popen(
+                [sys.executable, utils_path, "speak", text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+    except Exception as e:
+        logger.warning(f"No se pudo invocar utils.py speak: {e}")
+    print(f"(LOG) {text}")
 
 def ensure_infrastructure() -> bool:
     """Asegura que Waydroid y Weston estén operativos de forma robusta"""
@@ -338,11 +347,11 @@ def monitor_loop() -> None:
                             
                             # Enrutamiento de audio (Intento rápido)
                             try:
-                                virtual_source = subprocess.check_output("pactl list short sources | grep 'FinaVoice.monitor' | cut -f1", shell=True).decode().strip()
-                                output = subprocess.check_output("pactl list source-outputs", shell=True).decode()
+                                virtual_source = subprocess.check_output("LC_ALL=C pactl list short sources | grep 'FinaVoice.monitor' | cut -f1", shell=True).decode().strip()
+                                output = subprocess.check_output("LC_ALL=C pactl list source-outputs", shell=True).decode()
+                                waydroid_id = None
                                 if "Waydroid" in output:
-                                    blocks = output.split("Salida de fuente #")
-                                    for b in blocks:
+                                    for b in re.split(r"(?:Source Output|Salida de fuente) #", output):
                                         if "Waydroid" in b:
                                             waydroid_id = b.split("\n")[0].strip()
                                             break

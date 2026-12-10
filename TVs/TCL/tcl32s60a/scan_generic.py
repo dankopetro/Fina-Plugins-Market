@@ -16,7 +16,7 @@ def get_config_dir() -> str:
     """Obtiene el directorio de configuración de Fina siguiendo estándares XDG"""
     xdg_config = os.environ.get("XDG_CONFIG_HOME")
     if xdg_config:
-        return str(xdg_config)
+        return str(Path(xdg_config) / "Fina")
     return str(Path.home() / ".config" / "Fina")
 
 def get_tv_ip() -> Optional[str]:
