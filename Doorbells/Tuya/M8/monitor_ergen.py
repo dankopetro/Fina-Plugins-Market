@@ -264,6 +264,32 @@ def api_notify(endpoint: str, data: Dict[str, Any]) -> None:
     except Exception:
         pass
 
+
+def check_tuya_ring_notification(last_notif_id: str) -> Tuple[bool, str]:
+    """Detecta notificaciones de timbre de Tuya/SmartLife en Waydroid vía ADB."""
+    try:
+        res = subprocess.run(
+            ["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "dumpsys", "notification", "--noredact"],
+            capture_output=True, text=True, timeout=2
+        )
+        if res.returncode != 0 or not res.stdout:
+            return False, last_notif_id
+
+        # Buscar bloques de NotificationRecord de com.tuya.smart o com.tuya.smartlife
+        for block in res.stdout.split("NotificationRecord("):
+            if "com.tuya.smart" not in block:
+                continue
+            low = block.lower()
+            if any(k in low for k in ["timbre", "doorbell", "ring", "llamada", "visitor", "visitante", "puerta", "call"]):
+                m = re.search(r"key=([^\s\)]+)", block)
+                p = re.search(r"postTime=(\d+)", block)
+                notif_id = f"{m.group(1) if m else 'tuya'}:{p.group(1) if p else ''}"
+                if notif_id != last_notif_id:
+                    return True, notif_id
+    except Exception:
+        pass
+    return False, last_notif_id
+
 def monitor_loop() -> None:
     """Bucle principal de monitoreo reactivo"""
     logger.info("🚀 [AUTO-START] Iniciando vigilancia del Timbre M8...")
@@ -289,9 +315,12 @@ def monitor_loop() -> None:
     was_online: bool = is_device_online(doorbell_ip)
     last_trigger: float = 0.0
     failures: int = 0
+    last_notif_id: str = ""
+    loop_count: int = 0
 
     while True:
         try:
+            loop_count += 1
             # Auto-Heal Streamer
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(0.2)
@@ -301,19 +330,22 @@ def monitor_loop() -> None:
                         subprocess.Popen([sys.executable, str_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
             current_online: bool = is_device_online(doorbell_ip)
-            
+            notif_ring: bool = False
+            if not current_online and loop_count % 2 == 0:
+                notif_ring, last_notif_id = check_tuya_ring_notification(last_notif_id)
+
             if not current_online and was_online:
                 logger.warning(f"📴 Timbre en {doorbell_ip} se ha desconectado.")
-            
-            if not current_online and failures % 10 == 0:
+
+            if not current_online and not notif_ring and failures % 10 == 0:
                 logger.info(f"⏳ Vigilancia activa... {doorbell_ip} sigue offline (Check #{failures})")
 
-            if current_online:
+            if current_online or notif_ring:
                 failures = 0
                 now: float = time.time()
-                # Detección de flanco de subida (Ring)
-                if not was_online:
-                    logger.info("🔔 ¡TIMBRE ACTIVADO!")
+                # Detección de flanco de subida (Ping o Notificación Tuya en Waydroid)
+                if not was_online or notif_ring:
+                    logger.info("🔔 ¡TIMBRE ACTIVADO!" + (" (Notificación Tuya)" if notif_ring else ""))
                     if (now - last_trigger) > 60:
                         last_trigger = now
                         speak_local("Alguien toca el timbre.")
