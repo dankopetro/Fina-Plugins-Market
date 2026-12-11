@@ -582,7 +582,7 @@ def monitor_loop() -> None:
             notif_ring: bool = False
             notif_text: str = ""
 
-            if not current_online and loop_count % 2 == 0:
+            if loop_count % 2 == 0:
                 if not notif_baseline_ready:
                     # Primer volcado válido: registrar todo como línea base (no dispara).
                     _, seen_notifs, notif_baseline_ready, _ = check_tuya_ring_notification(seen_notifs, notif_baseline_ready)
