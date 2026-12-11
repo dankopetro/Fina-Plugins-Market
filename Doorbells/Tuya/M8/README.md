@@ -13,6 +13,11 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **No hace falta configurar la IP:** el toque se detecta por las notificaciones de la app Tuya en Waydroid. La **MAC** es la identidad estable y la IP se resuelve sola cuando el equipo está despierto.
 *   **Asignación desde la UI:** en *Escanear Red* elegí el tipo **Timbre** para guardar su MAC automáticamente.
 
+## 🧪 Pruebas sin tocar el timbre
+*   **Flujo completo (simulado):** `python3 test_doorbell.py` abre el panel/stream, interactúa con Waydroid y cuelga la visita. No requiere que toques el timbre.
+*   **Solo la lógica de detección (offline):** `python3 test_doorbell_parser.py` simula volcados de `dumpsys notification` y verifica línea base, toque nuevo, notificación vieja, de servicio y de estado. No necesita ADB/Waydroid.
+*   **Solo cámara/stream:** desde la UI, la tarjeta **“Timbre Cam”** ejecuta el monitor con `--trigger` (muestra el stream ~3 s).
+
 
 ## 🛠️ Cómo Instalar este Plugin (Modo Manual)
 
