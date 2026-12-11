@@ -8,12 +8,32 @@ import json
 import re
 import socket
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional, Any, List, Dict, Tuple
 
 # Configuración Base
 CHECK_INTERVAL: float = 1.5
 VIRTUAL_SINK_NAME: str = "FinaVoice"
+# Tiempo de gracia tras el arranque: Android/Tuya publica sus notificaciones de
+# servicio en este lapso y no deben interpretarse como un toque de timbre.
+STARTUP_GRACE: float = 30.0
+# Una notificación solo cuenta como toque si su postTime es realmente reciente.
+RING_FRESH_MS: int = 30000
+# Palabras que identifican un toque real en el texto visible de la notificación.
+RING_KEYWORDS: Tuple[str, ...] = (
+    "timbre", "doorbell", "visita", "visitante", "tocan", "tocó", "tocando",
+    "llamando", "ring",
+)
+# Notificaciones de estado/movimiento de Tuya que NO son un toque de timbre.
+IGNORE_KEYWORDS: Tuple[str, ...] = (
+    "desconect", "offline", "sin conexión", "sin conexion", "en línea", "en linea",
+    "online", "batería", "bateria", "battery", "actualiz", "update", "conectad",
+    "movimiento", "motion", "temperatura", "humedad",
+)
+# Retención del estado persistido de notificaciones ya vistas (segundos).
+NOTIF_STATE_MAX_AGE: int = 7 * 24 * 3600
+NOTIF_STATE_MAX_ITEMS: int = 80
 # Configurar logging profesional INMEDIATO
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 logger = logging.getLogger("DoorbellMonitor")
@@ -55,6 +75,72 @@ def get_config_dir() -> str:
     if xdg_config:
         return str(Path(xdg_config) / "Fina")
     return str(Path.home() / ".config" / "Fina")
+
+def get_settings_path() -> str:
+    return os.path.join(get_config_dir(), "settings.json")
+
+def get_setting(key: str, default: str = "") -> str:
+    """Lee una clave de settings.json (sección apis o raíz)."""
+    try:
+        with open(get_settings_path(), "r", encoding="utf-8") as f:
+            data: Dict[str, Any] = json.load(f)
+        apis: Dict[str, Any] = data.get("apis", {}) or {}
+        value: Any = apis.get(key) or data.get(key)
+        return str(value) if value else default
+    except Exception:
+        return default
+
+def update_settings_api(key: str, value: str) -> None:
+    """Actualiza una clave en apis de settings.json preservando el resto."""
+    path: str = get_settings_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data: Dict[str, Any] = json.load(f)
+        apis: Dict[str, Any] = data.setdefault("apis", {})
+        if str(apis.get(key, "")) == str(value):
+            return
+        apis[key] = value
+        tmp_path: str = path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+        os.replace(tmp_path, path)
+        logger.info(f"⚙️ settings.json actualizado: {key}={value}")
+    except Exception as e:
+        logger.debug(f"No se pudo actualizar {key} en settings.json: {e}")
+
+def get_notif_state_path() -> str:
+    return os.path.join(get_config_dir(), "doorbell_notif_state.json")
+
+def load_seen_notifications() -> Dict[str, int]:
+    """Carga los IDs de notificaciones ya vistas (persistencia entre reinicios)."""
+    try:
+        with open(get_notif_state_path(), "r", encoding="utf-8") as f:
+            data: Any = json.load(f)
+        seen: Any = data.get("seen", {}) if isinstance(data, dict) else {}
+        if not isinstance(seen, dict):
+            return {}
+        now: int = int(time.time())
+        out: Dict[str, int] = {}
+        for notif_id, post_time in seen.items():
+            try:
+                pt: int = int(post_time)
+            except (TypeError, ValueError):
+                continue
+            if pt and (now - (pt // 1000)) <= NOTIF_STATE_MAX_AGE:
+                out[str(notif_id)] = pt
+        return out
+    except Exception:
+        return {}
+
+def save_seen_notifications(seen: Dict[str, int]) -> None:
+    """Persiste los últimos IDs vistos, acotado para no crecer indefinidamente."""
+    try:
+        items: List[Tuple[str, int]] = sorted(seen.items(), key=lambda kv: kv[1], reverse=True)[:NOTIF_STATE_MAX_ITEMS]
+        os.makedirs(get_config_dir(), exist_ok=True)
+        with open(get_notif_state_path(), "w", encoding="utf-8") as f:
+            json.dump({"seen": dict(items), "updated": int(time.time())}, f)
+    except Exception as e:
+        logger.debug(f"No se pudo guardar el estado de notificaciones: {e}")
 
 def find_project_root() -> Optional[str]:
     """Busca la raíz del proyecto basándose en package.json"""
@@ -162,6 +248,82 @@ def is_device_online(ip: str) -> bool:
     except Exception:
         return False
 
+def get_local_ip() -> Optional[str]:
+    """Detecta la IP local de la interfaz activa."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("8.8.8.8", 80))
+        local_ip: str = s.getsockname()[0]
+        s.close()
+        if local_ip and not local_ip.startswith("127."):
+            return local_ip
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(["ip", "route", "get", "1"], capture_output=True, text=True, timeout=1)
+        match = re.search(r"src\s+([\d\.]+)", res.stdout)
+        if match:
+            return match.group(1)
+    except Exception:
+        pass
+    return None
+
+def get_arp_entry(ip: str) -> Optional[str]:
+    """Devuelve la MAC asociada a una IP según la tabla ARP (sin escanear)."""
+    if not ip:
+        return None
+    try:
+        res = subprocess.run(["ip", "neigh", "show", ip], capture_output=True, text=True, timeout=2)
+        match = re.search(r"lladdr\s+([0-9a-fA-F:]{17})", res.stdout)
+        return match.group(1).upper() if match else None
+    except Exception:
+        return None
+
+def find_ip_by_mac(mac: str) -> Optional[str]:
+    """Busca una MAC en la tabla ARP local (rápido, sin tráfico de red)."""
+    if not mac:
+        return None
+    target: str = mac.upper()
+    try:
+        res = subprocess.run(["ip", "neigh"], capture_output=True, text=True, timeout=2)
+        for line in res.stdout.splitlines():
+            if target in line.upper():
+                parts: List[str] = line.split()
+                if parts:
+                    return parts[0]
+    except Exception:
+        pass
+    return None
+
+def scan_ip_by_mac(mac: str) -> Optional[str]:
+    """Ping sweep /24 bajo demanda para poblar ARP y localizar la MAC estable."""
+    if not mac:
+        return None
+    local_ip: Optional[str] = get_local_ip()
+    if not local_ip:
+        return None
+    subnet: str = ".".join(local_ip.split(".")[:3])
+
+    def ping_host(host: str) -> str:
+        try:
+            subprocess.run(
+                ["ping", "-c", "1", "-W", "1", host],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            return host
+        except Exception:
+            return ""
+
+    try:
+        with ThreadPoolExecutor(max_workers=50) as executor:
+            list(executor.map(ping_host, [f"{subnet}.{i}" for i in range(1, 255)]))
+    except Exception:
+        pass
+    return find_ip_by_mac(mac)
+
 def speak_local(text: str) -> None:
     """Feedback de voz local usando utils.py del proyecto o sistema"""
     logger.info(f"🗣️ Notificación: {text}")
@@ -265,30 +427,110 @@ def api_notify(endpoint: str, data: Dict[str, Any]) -> None:
         pass
 
 
-def check_tuya_ring_notification(last_notif_id: str) -> Tuple[bool, str]:
-    """Detecta notificaciones de timbre de Tuya/SmartLife en Waydroid vía ADB."""
+def read_notification_dump() -> str:
+    """Lee el volcado de notificaciones de Android vía ADB."""
     try:
         res = subprocess.run(
             ["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "dumpsys", "notification", "--noredact"],
-            capture_output=True, text=True, timeout=2
+            capture_output=True, text=True, timeout=3
         )
-        if res.returncode != 0 or not res.stdout:
-            return False, last_notif_id
-
-        # Buscar bloques de NotificationRecord de com.tuya.smart o com.tuya.smartlife
-        for block in res.stdout.split("NotificationRecord("):
-            if "com.tuya.smart" not in block:
-                continue
-            low = block.lower()
-            if any(k in low for k in ["timbre", "doorbell", "ring", "llamada", "visitor", "visitante", "puerta", "call"]):
-                m = re.search(r"key=([^\s\)]+)", block)
-                p = re.search(r"postTime=(\d+)", block)
-                notif_id = f"{m.group(1) if m else 'tuya'}:{p.group(1) if p else ''}"
-                if notif_id != last_notif_id:
-                    return True, notif_id
+        if res.returncode != 0:
+            return ""
+        return res.stdout or ""
     except Exception:
-        pass
-    return False, last_notif_id
+        return ""
+
+def visible_notification_text(block: str) -> str:
+    """Extrae solo el texto visible (título/mensaje), evitando canales y metadatos."""
+    values: List[str] = re.findall(
+        r"(?:android\.title|android\.text|tickerText)=(.*?)(?:\n|$)", block
+    )
+    return " ".join(values).strip().lower()
+
+def is_service_notification(block: str) -> bool:
+    """Descarta notificaciones persistentes/de servicio (ONGOING/FOREGROUND)."""
+    match = re.search(r"flags=0x([0-9a-fA-F]+)", block)
+    if not match:
+        return False
+    try:
+        flags: int = int(match.group(1), 16)
+    except ValueError:
+        return False
+    # FLAG_ONGOING_EVENT (0x2) | FLAG_FOREGROUND_SERVICE (0x40)
+    return bool(flags & 0x2 or flags & 0x40)
+
+def list_ring_notifications(raw: str) -> Dict[str, Tuple[int, str]]:
+    """Devuelve {id: (postTime_ms, texto)} de notificaciones de timbre activas."""
+    if not raw:
+        return {}
+    # La sección de archivo contiene notificaciones viejas ya descartadas.
+    cut_points: List[int] = [
+        idx for idx in (
+            raw.find("Archive (old notifications)"),
+            raw.find("mArchive"),
+        ) if idx != -1
+    ]
+    active: str = raw[:min(cut_points)] if cut_points else raw
+
+    found: Dict[str, Tuple[int, str]] = {}
+    for block in active.split("NotificationRecord("):
+        if "com.tuya.smart" not in block:
+            continue
+        if is_service_notification(block):
+            continue
+        text: str = visible_notification_text(block)
+        if any(keyword in text for keyword in IGNORE_KEYWORDS):
+            continue
+        if not any(keyword in text for keyword in RING_KEYWORDS):
+            continue
+        key_match = re.search(r"key=([^\s\)]+)", block)
+        time_match = re.search(r"postTime=(\d+)", block)
+        post_time: int = int(time_match.group(1)) if time_match else 0
+        notif_id: str = f"{key_match.group(1) if key_match else 'tuya'}:{post_time}"
+        found[notif_id] = (post_time, text.strip())
+    return found
+
+def check_tuya_ring_notification(
+    seen: Dict[str, int], baseline_ready: bool
+) -> Tuple[bool, Dict[str, int], bool, str]:
+    """Detecta un toque nuevo de Tuya evitando notificaciones previas o de servicio.
+
+    La primera lectura válida se usa como línea base (nunca dispara), y solo una
+    notificación nueva con postTime fresco se considera un toque real.
+    """
+    raw: str = read_notification_dump()
+    if not raw:
+        return False, seen, baseline_ready, ""
+
+    found: Dict[str, Tuple[int, str]] = list_ring_notifications(raw)
+    now_ms: int = int(time.time() * 1000)
+
+    if not baseline_ready:
+        initial_len: int = len(seen)
+        for notif_id, (post_time, _) in found.items():
+            seen.setdefault(notif_id, post_time)
+        if len(seen) != initial_len:
+            save_seen_notifications(seen)
+        logger.info(f"🧭 Línea base de notificaciones Tuya establecida ({len(found)} activas)")
+        return False, seen, True, ""
+
+    ring: bool = False
+    matched_text: str = ""
+    for notif_id, (post_time, notif_text) in found.items():
+        if notif_id in seen:
+            continue
+        if not post_time or (now_ms - post_time) > RING_FRESH_MS:
+            continue
+        ring = True
+        matched_text = notif_text
+        break
+
+    previous_len = len(seen)
+    for notif_id, (post_time, _) in found.items():
+        seen[notif_id] = post_time
+    if len(seen) != previous_len:
+        save_seen_notifications(seen)
+    return ring, seen, True, matched_text
 
 def monitor_loop() -> None:
     """Bucle principal de monitoreo reactivo"""
@@ -304,19 +546,26 @@ def monitor_loop() -> None:
         # No salimos, reintentaremos en el loop si es necesario
 
     doorbell_ip, configured = load_doorbell_config()
-    if not configured:
-        logger.warning("⚠️ Timbre no configurado en settings.json. Vigilancia pasiva.")
-        # En modo no configurado, al menos la infra ya quedó lista por si se usa el botón de prueba
-        while True: time.sleep(10) 
+    doorbell_mac: str = get_setting("TIMBRE_MAC", "").strip().upper()
+
+    if doorbell_mac and not doorbell_ip:
+        logger.info(f"🕵️ Timbre identificado por MAC {doorbell_mac}. Resolviendo IP...")
+        doorbell_ip = find_ip_by_mac(doorbell_mac) or ""
+    elif doorbell_ip:
+        logger.info(f"🕵️ Vigilancia armada en {doorbell_ip}")
+    else:
+        logger.info("🕵️ Timbre sin IP/MAC: detección por notificaciones Tuya (Waydroid).")
 
     setup_virtual_audio()
-    logger.info(f"🕵️ Vigilancia armada en {doorbell_ip}")
 
     was_online: bool = is_device_online(doorbell_ip)
     last_trigger: float = 0.0
     failures: int = 0
-    last_notif_id: str = ""
     loop_count: int = 0
+    started: float = time.time()
+    seen_notifs: Dict[str, int] = load_seen_notifications()
+    notif_baseline_ready: bool = False
+    last_mac_resolve: float = 0.0
 
     while True:
         try:
@@ -329,23 +578,48 @@ def monitor_loop() -> None:
                     if str_path:
                         subprocess.Popen([sys.executable, str_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
-            current_online: bool = is_device_online(doorbell_ip)
+            current_online: bool = is_device_online(doorbell_ip) if doorbell_ip else False
             notif_ring: bool = False
-            if not current_online and loop_count % 2 == 0:
-                notif_ring, last_notif_id = check_tuya_ring_notification(last_notif_id)
+            notif_text: str = ""
 
-            if not current_online and was_online:
+            if not current_online and loop_count % 2 == 0:
+                if not notif_baseline_ready:
+                    # Primer volcado válido: registrar todo como línea base (no dispara).
+                    _, seen_notifs, notif_baseline_ready, _ = check_tuya_ring_notification(seen_notifs, notif_baseline_ready)
+                elif (time.time() - started) >= STARTUP_GRACE:
+                    notif_ring, seen_notifs, notif_baseline_ready, notif_text = check_tuya_ring_notification(seen_notifs, notif_baseline_ready)
+
+            # Fase 2: resolver la IP actual a partir de la MAC estable (máx. cada 2 min).
+            if doorbell_mac and not current_online and (time.time() - last_mac_resolve) > 120:
+                last_mac_resolve = time.time()
+                resolved_ip: Optional[str] = find_ip_by_mac(doorbell_mac) or scan_ip_by_mac(doorbell_mac)
+                if resolved_ip and resolved_ip != doorbell_ip:
+                    logger.info(f"🔄 IP del timbre actualizada por MAC: {doorbell_ip or '—'} → {resolved_ip}")
+                    doorbell_ip = resolved_ip
+                    update_settings_api("TIMBRE_IP", resolved_ip)
+
+            # Fase 2: aprender la MAC cuando el timbre responde al ping.
+            if not doorbell_mac and current_online and doorbell_ip:
+                learned_mac: Optional[str] = get_arp_entry(doorbell_ip)
+                if learned_mac:
+                    doorbell_mac = learned_mac
+                    update_settings_api("TIMBRE_MAC", learned_mac)
+                    logger.info(f"🧬 MAC del timbre aprendida: {learned_mac}")
+
+            if not current_online and was_online and doorbell_ip:
                 logger.warning(f"📴 Timbre en {doorbell_ip} se ha desconectado.")
 
-            if not current_online and not notif_ring and failures % 10 == 0:
-                logger.info(f"⏳ Vigilancia activa... {doorbell_ip} sigue offline (Check #{failures})")
+            if not current_online and not notif_ring and failures % 10 == 0 and doorbell_ip:
+                logger.info(f"⏳ Vigilancia activa... {doorbell_ip} sigue offline (Check #{failures}); notificaciones Tuya activas.")
 
             if current_online or notif_ring:
                 failures = 0
                 now: float = time.time()
-                # Detección de flanco de subida (Ping o Notificación Tuya en Waydroid)
-                if not was_online or notif_ring:
-                    logger.info("🔔 ¡TIMBRE ACTIVADO!" + (" (Notificación Tuya)" if notif_ring else ""))
+                # Solo una notificación NUEVA de Tuya dispara el aviso. El ping es diagnóstico.
+                if notif_ring:
+                    logger.info("🔔 ¡TIMBRE ACTIVADO! (Notificación Tuya)")
+                    if notif_text:
+                        logger.info(f"📩 Texto detectado: {notif_text[:140]}")
                     if (now - last_trigger) > 60:
                         last_trigger = now
                         speak_local("Alguien toca el timbre.")
@@ -444,9 +718,12 @@ def monitor_loop() -> None:
 
                     else:
                         logger.info("⏳ Ignorando (Cooldown).")
-                    
+
+                if current_online:
+                    if not was_online and doorbell_ip:
+                        logger.info(f"✅ Timbre en línea en {doorbell_ip} (ping). Sin aviso de visita.")
                     was_online = True
-            
+
             else:
                 # OFFLINE DETECTADO
                 # LÓGICA ANTI-REBOTE: Requiere 3 fallos consecutivos

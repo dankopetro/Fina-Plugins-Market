@@ -7,6 +7,13 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: Fina levantará una interfaz visual en tu escritorio para que puedas ver la cámara del timbre y saber quién está afuera *"sin salirte de tus quehaceres"*.
 *   **Finalizar Visitas**: Una vez que verificas la cámara, usa el comando `"Cuelga el timbre"` para cerrar la ventana del stream de video del tuya doorbell.
 
+## 🆕 v3.5.10 — Detección confiable e IP opcional
+*   **Sin falsos avisos al arrancar:** establece una línea base de notificaciones, ignora las persistentes/de servicio y solo avisa ante un toque nuevo y fresco.
+*   **Persistencia:** recuerda los avisos ya vistos en `~/.config/Fina/doorbell_notif_state.json` (reiniciar Fina no repite el aviso).
+*   **No hace falta configurar la IP:** el toque se detecta por las notificaciones de la app Tuya en Waydroid. La **MAC** es la identidad estable y la IP se resuelve sola cuando el equipo está despierto.
+*   **Asignación desde la UI:** en *Escanear Red* elegí el tipo **Timbre** para guardar su MAC automáticamente.
+
+
 ## 🛠️ Cómo Instalar este Plugin (Modo Manual)
 
 Evita las frustraciones y utiliza el **instalador de Fina Market** interactivo desde dentro de tu aplicación Fina Ergen para incorporar este dispositivo.
