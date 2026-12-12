@@ -269,17 +269,58 @@ def load_doorbell_config() -> Tuple[str, bool]:
                 pass
     return doorbell_ip, configured
 
-def wait_for_adb(target: str, timeout: int = 60) -> bool:
-    """Espera a que el dispositivo ADB esté listo"""
+def adb_device_ready(target: str) -> bool:
+    """True solo si `target` figura como 'device' (nunca 'offline')."""
+    try:
+        res = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=3) # type: ignore
+        for line in res.stdout.splitlines():
+            if line.startswith(target) and "\tdevice" in line:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def reconnect_adb(target: str = "") -> bool:
+    """Reconexión limpia de ADB y verificación real de arranque de Android."""
+    tgt: str = target or WAYDROID_ADB_DEFAULT
+    try:
+        subprocess.run(["adb", "disconnect", tgt], capture_output=True, timeout=5) # type: ignore
+        subprocess.run(["adb", "connect", tgt], capture_output=True, timeout=5) # type: ignore
+        if not adb_device_ready(tgt):
+            return False
+        probe = subprocess.run(
+            ["adb", "-s", tgt, "shell", "getprop", "sys.boot_completed"],
+            capture_output=True, text=True, timeout=4,
+        ) # type: ignore
+        return probe.returncode == 0 and "1" in probe.stdout
+    except Exception:
+        return False
+
+
+def wait_for_adb(target: str, timeout: int = 180) -> bool:
+    """Espera a que Android arranque y ADB quede en estado 'device' (no 'offline').
+
+    El arranque en frío de Waydroid puede tardar más de un minuto; por eso el
+    timeout es amplio y se registra el progreso para no parecer colgado.
+    """
     start: float = time.time()
+    last_log: float = 0.0
     while time.time() - start < timeout:
         try:
             subprocess.run(["adb", "connect", target], capture_output=True, timeout=5) # type: ignore
-            res = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=3) # type: ignore
-            if target in res.stdout and "device" in res.stdout and "offline" not in res.stdout:
-                return True
+            if adb_device_ready(target):
+                probe = subprocess.run(
+                    ["adb", "-s", target, "shell", "getprop", "sys.boot_completed"],
+                    capture_output=True, text=True, timeout=4,
+                ) # type: ignore
+                if probe.returncode == 0 and "1" in probe.stdout:
+                    return True
         except Exception:
             pass
+        if time.time() - last_log >= 15:
+            last_log = time.time()
+            logger.info(f"⏳ Esperando arranque de Android/ADB... ({int(time.time() - start)}s/{timeout}s)")
         time.sleep(2)
     return False
 
@@ -875,9 +916,8 @@ def ensure_infrastructure() -> bool:
         # 1. Chequeo de proceso vivo
         check_weston = subprocess.run("pgrep -f 'weston.*config'", shell=True, capture_output=True)
         
-        # 2. Chequeo de ADB vivo (salud real del sistema)
-        check_adb = subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "getprop", "sys.boot_completed"], capture_output=True, timeout=3)
-        adb_alive = (check_adb.returncode == 0)
+        # 2. Salud real de ADB (con reconexión limpia antes de declararlo muerto)
+        adb_alive = reconnect_adb()
 
         if check_weston.returncode != 0 or not adb_alive:
             if check_weston.returncode == 0 and not adb_alive:
@@ -906,11 +946,12 @@ def ensure_infrastructure() -> bool:
                 cwd=proj_root
             )
             
-            if not wait_for_adb(WAYDROID_ADB_DEFAULT):
-                logger.error("❌ Error: Waydroid no respondió.")
+            if not wait_for_adb(WAYDROID_ADB_DEFAULT, timeout=240):
+                logger.error("❌ Error: Waydroid no respondió tras 240s.")
                 return False
 
-            time.sleep(5)
+            get_waydroid_ip()  # Ya arrancado: refrescamos la IP real
+            time.sleep(3)
             # Desbloqueo y pre-calentamiento (sin coordenadas: headless).
             ensure_screen_awake()
             subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "am", "start", "-n", "com.tuya.smart/com.smart.ThingSplashActivity"], capture_output=True) # type: ignore
@@ -1127,13 +1168,25 @@ def monitor_loop() -> None:
     while True:
         try:
             loop_count += 1
-            # Auto-Heal Streamer
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(0.2)
-                if s.connect_ex(('127.0.0.1', 8555)) != 0:
-                    str_path = find_script("streamer.py")
-                    if str_path:
-                        subprocess.Popen([sys.executable, str_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+            # Auto-heal ADB: Waydroid puede caerse o quedar en estado 'offline'.
+            if loop_count % 10 == 0 and not adb_device_ready(WAYDROID_ADB_DEFAULT):
+                logger.warning("🔌 ADB caído u 'offline'. Reconectando con Waydroid...")
+                get_waydroid_ip()
+                if not reconnect_adb():
+                    logger.warning("🚑 Reconstruyendo infraestructura Android...")
+                    ensure_infrastructure()
+
+            # Auto-Heal Streamer (sin lanzar copias duplicadas)
+            if loop_count % 5 == 0:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.2)
+                    if s.connect_ex(('127.0.0.1', 8555)) != 0:
+                        running = subprocess.run("pgrep -f 'streamer.py'", shell=True, capture_output=True)
+                        str_path = find_script("streamer.py")
+                        if str_path and running.returncode != 0:
+                            logger.info("🎥 Streamer no detectado. Relanzando...")
+                            subprocess.Popen([sys.executable, str_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
             current_online: bool = is_device_online(doorbell_ip) if doorbell_ip else False
             notif_ring: bool = False

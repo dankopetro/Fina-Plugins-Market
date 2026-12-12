@@ -10,7 +10,7 @@ import re
 from typing import Optional, Any, List, Dict, Tuple, cast
 
 HTTP_PORT: int = 8555
-WAYDROID_ADB_DEFAULT: str = "127.0.0.1:5555"
+WAYDROID_ADB_DEFAULT: str = "192.168.240.112:5555"
 
 def get_waydroid_ip() -> str:
     """Intenta detectar la IP de Waydroid dinámicamente"""
@@ -50,6 +50,12 @@ def capture_worker() -> None:
     
     while _capture_active:
         target_adb: str = get_waydroid_ip()
+        # Reconexión limpia antes de capturar (evita quedarse en 'offline').
+        try:
+            subprocess.run(["adb", "disconnect", target_adb], capture_output=True, timeout=5)
+            subprocess.run(["adb", "connect", target_adb], capture_output=True, timeout=5)
+        except Exception:
+            pass
         
         # ADB screenrecord a pipe
         cmd_adb: List[str] = [

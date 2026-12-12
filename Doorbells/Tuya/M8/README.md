@@ -8,6 +8,13 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.12 — Arranque Android confiable y auto-reparación de ADB
+
+- **Espera realista:** el arranque en frío de Waydroid tarda más de 60 s. Ahora `wait_for_adb` espera **180 s** (y la infraestructura hasta **240 s**) mostrando progreso cada 15 s.
+- **Reconexión limpia:** antes de declarar "Weston fantasma" se hace `adb disconnect` + `adb connect` y se verifica `sys.boot_completed=1`.
+- **Auto-reparación:** el bucle revisa ADB cada ~10 ciclos; si está caído u `offline`, reconecta y, si no vuelve, reconstruye la infraestructura. Ya no queda en vigilancia pasiva sin poder leer notificaciones.
+- **Streamer:** ADB por defecto `192.168.240.112:5555` y reconexión antes de cada captura; no se lanzan copias duplicadas.
+
 ## 🆕 v3.5.11 — Timbre por nombre de nodo + stream headless
 *   **UI Automator:** atender, push-to-talk y colgar se resuelven buscando `resource-id`, texto o `content-desc` (`Atender`/`Answer`, `Colgar`/`Hang up`) y tocando el centro del nodo. Las coordenadas fijas quedan solo como último respaldo.
 *   **`postTime=0` corregido:** cuando Tuya no publica la hora de la notificación, se usan otros campos (`when`, `creationTime`, …) y, si tampoco existen, el aviso se dispara por ser una notificación **nueva** respecto de la línea base.
