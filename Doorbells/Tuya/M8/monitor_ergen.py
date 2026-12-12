@@ -628,6 +628,7 @@ def answer_doorbell() -> bool:
         node: Optional[Dict[str, Any]] = find_node(xml, ANSWER_SELECTORS)
         if node:
             logger.info("[UI] Nodo 'Atender' encontrado en la ventana activa.")
+            save_ui_diagnostics("answer_ok", xml, f"id={node['id']} bounds={node['bounds']}")
             tap_node(node)
             return True
 
@@ -640,6 +641,7 @@ def answer_doorbell() -> bool:
         node = find_node(xml, ANSWER_SELECTORS)
         if node:
             logger.info("[UI] Nodo 'Atender' encontrado en el panel de notificaciones.")
+            save_ui_diagnostics("answer_ok_shade", xml, f"id={node['id']} bounds={node['bounds']}")
             tap_node(node)
             time.sleep(0.5)
             collapse_notifications()
