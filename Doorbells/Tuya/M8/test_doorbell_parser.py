@@ -74,6 +74,122 @@ def _with_active(raw: str, extra: str) -> str:
     return active + extra + marker + archive
 
 
+UI_XML: str = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout"
+        package="com.android.systemui" content-desc="" bounds="[0,0][450,820]">
+    <node index="1" text="Atender" resource-id="com.tuya.smart:id/btn_notification_accept"
+          class="android.widget.Button" package="com.tuya.smart" content-desc=""
+          bounds="[40,120][200,180]" />
+    <node index="2" text="Colgar" resource-id="com.tuya.smart:id/btn_notification_reject"
+          class="android.widget.Button" package="com.tuya.smart" content-desc=""
+          bounds="[240,120][400,180]" />
+    <node index="3" text="" resource-id="com.tuya.smart:id/camera_full_talk_btn"
+          class="android.widget.ImageView" package="com.tuya.smart"
+          content-desc="Pulse para hablar" bounds="[150,600][300,700]" />
+  </node>
+</hierarchy>
+"""
+
+
+def _ui_tests(mod: Any) -> bool:
+    """Pruebas offline de los selectores de nodo (UI Automator)."""
+    answer = mod.find_node(UI_XML, mod.ANSWER_SELECTORS)
+    if not answer or "btn_notification_accept" not in answer["id"]:
+        print(f"FALLO: no se encontró 'Atender' por resource-id: {answer}")
+        return False
+    if mod.node_center(answer) != (120, 150):
+        print(f"FALLO: centro de 'Atender' incorrecto: {mod.node_center(answer)}")
+        return False
+
+    ptt = mod.find_node(UI_XML, mod.PTT_SELECTORS)
+    if not ptt or "camera_full_talk_btn" not in ptt["id"]:
+        print(f"FALLO: no se encontró el PTT: {ptt}")
+        return False
+    if mod.node_center(ptt) != (225, 650):
+        print(f"FALLO: centro del PTT incorrecto: {mod.node_center(ptt)}")
+        return False
+
+    hangup = mod.find_node(UI_XML, mod.HANGUP_SELECTORS)
+    if not hangup or "btn_notification_reject" not in hangup["id"]:
+        print(f"FALLO: no se encontró 'Colgar': {hangup}")
+        return False
+
+    missing = mod.find_node("<hierarchy rotation='0'></hierarchy>", mod.ANSWER_SELECTORS)
+    if missing is not None:
+        print(f"FALLO: un XML vacío no debe devolver nodo: {missing}")
+        return False
+
+    # Sin resource-id: debe caer al texto visible (español e inglés).
+    for label in ("Atender", "Answer"):
+        text_xml = (
+            "<hierarchy rotation='0'><node text='%s' resource-id='systemui:row' "
+            "content-desc='' bounds='[10,20][110,80]'/></hierarchy>" % label
+        )
+        node = mod.find_node(text_xml, mod.ANSWER_SELECTORS)
+        if not node:
+            print(f"FALLO: no se encontró 'Atender' por texto {label!r}")
+            return False
+        if mod.node_center(node) != (60, 50):
+            print(f"FALLO: centro por texto incorrecto para {label!r}: {mod.node_center(node)}")
+            return False
+
+    print("OK: selectores de nodo (id, texto es/en, centro, ausencia).")
+    return True
+
+
+def _parser_edge_tests(mod: Any, raw: str, current: List[str]) -> bool:
+    """postTime=0 y re-timbre con la misma clave."""
+    now_ms: int = int(time.time() * 1000)
+
+    # Timestamp por otros campos cuando postTime=0.
+    plain = _block("notime", 0, "Timbre", "Dispositivo llamando")
+    if mod.notification_timestamp(plain) != 0:
+        print("FALLO: sin hora real, notification_timestamp debe devolver 0.")
+        return False
+    with_when = plain.replace("postTime=0", f"postTime=0\n    when={now_ms}")
+    if mod.notification_timestamp(with_when) != now_ms:
+        print(f"FALLO: 'when' no se usó como respaldo: {mod.notification_timestamp(with_when)}")
+        return False
+    seconds_block = plain.replace("postTime=0", "postTime=0\n    when=1700000000")
+    if mod.notification_timestamp(seconds_block) != 1700000000000:
+        print("FALLO: los segundos no se convirtieron a milisegundos.")
+        return False
+
+    # Reiniciar línea base para aislar estas pruebas.
+    seen: Dict[str, int] = {}
+    current[0] = raw
+    mod.check_tuya_ring_notification(seen, False)
+
+    # postTime=0 nueva: debe disparar.
+    no_time_block = _block("notime2", 0, "Timbre", "Dispositivo llamando")
+    current[0] = _with_active(raw, no_time_block)
+    ring, seen, ready, text = mod.check_tuya_ring_notification(seen, True)
+    print(f"postTime=0 nuevo: ring={ring}")
+    if not ring:
+        print("FALLO: una notificación nueva sin postTime debe disparar.")
+        return False
+
+    # Repetida mientras sigue activa: no vuelve a disparar.
+    ring, seen, ready, text = mod.check_tuya_ring_notification(seen, True)
+    if ring:
+        print("FALLO: la misma notificación no debe disparar dos veces seguidas.")
+        return False
+
+    # Desaparece y reaparece (segundo timbre con la misma clave): dispara.
+    current[0] = raw
+    mod.check_tuya_ring_notification(seen, True)
+    current[0] = _with_active(raw, no_time_block)
+    ring, seen, ready, text = mod.check_tuya_ring_notification(seen, True)
+    print(f"Re-timbre misma clave: ring={ring}")
+    if not ring:
+        print("FALLO: un segundo timbre con la misma clave debe volver a disparar.")
+        return False
+
+    print("OK: postTime=0, 'when' y re-timbre.")
+    return True
+
+
 def main() -> int:
     mod = _load_monitor()
     now_ms: int = int(time.time() * 1000)
@@ -138,6 +254,14 @@ def main() -> int:
     print(f"Servicio nuevo: ring={ring}")
     if ring:
         print("FALLO: una notificación de servicio no debe disparar.")
+        return 1
+
+    # --- 8. postTime=0, 'when' y re-timbre ---
+    if not _parser_edge_tests(mod, raw, current):
+        return 1
+
+    # --- 9. Selectores de nodo de la UI ---
+    if not _ui_tests(mod):
         return 1
 
     print("OK: todas las pruebas del parser pasaron.")

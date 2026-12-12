@@ -3,20 +3,29 @@
 Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videoporteros y timbres fabricados bajo la plataforma **Tuya Smart / Smart Life** (como el Timbre de videovigilancia Tuya M8).
 
 ## 🚀 Funcionalidades Incluidas
-*   **Alerta en Tiempo Real**: Si tocan el timbre físico, Fina interrumpirá su proceso para avisarte: `"Están tocando el timbre de la puerta"`.
-*   **Visualización Rápida (Stream)**: Fina levantará una interfaz visual en tu escritorio para que puedas ver la cámara del timbre y saber quién está afuera *"sin salirte de tus quehaceres"*.
-*   **Finalizar Visitas**: Una vez que verificas la cámara, usa el comando `"Cuelga el timbre"` para cerrar la ventana del stream de video del tuya doorbell.
+*   **Alerta en Tiempo Real**: Si tocan el timbre físico, Fina interrumpirá su proceso para avisarte: `"Alguien está en la puerta"`.
+*   **Atención automática por nombre de nodo**: Fina toca el nodo **“Atender”** de la notificación de Tuya (no coordenadas fijas), espera la conexión y hace **push-to-talk** sobre el nodo del micrófono para avisar que será atendido.
+*   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
+*   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
+
+## 🆕 v3.5.11 — Timbre por nombre de nodo + stream headless
+*   **UI Automator:** atender, push-to-talk y colgar se resuelven buscando `resource-id`, texto o `content-desc` (`Atender`/`Answer`, `Colgar`/`Hang up`) y tocando el centro del nodo. Las coordenadas fijas quedan solo como último respaldo.
+*   **`postTime=0` corregido:** cuando Tuya no publica la hora de la notificación, se usan otros campos (`when`, `creationTime`, …) y, si tampoco existen, el aviso se dispara por ser una notificación **nueva** respecto de la línea base.
+*   **Re-timbre garantizado:** los IDs que dejan de estar activos se podan, así un segundo toque con la misma clave vuelve a avisar.
+*   **Weston headless:** `scripts/start_hidden_system.sh` ya no usa `kdocker`/`xdotool`; el display virtual produce frames siempre y se evita que Android duerma con `svc power stayon true`.
+*   **Diagnóstico:** `monitor_ergen.py --ui-probe` lista los nodos visibles y guarda el dump en `~/.config/Fina/Logs/<fecha>/doorbell_ui_*`.
+
+## 🧪 Pruebas sin tocar el timbre
+*   **Flujo completo (simulado):** `python3 test_doorbell.py` abre el panel/stream, interactúa con Waydroid y cuelga la visita. No requiere que toques el timbre.
+*   **Solo la lógica de detección y selectores (offline):** `python3 test_doorbell_parser.py` simula volcados de `dumpsys notification` (incluido `postTime=0`) y XML de UI Automator, y verifica línea base, toque nuevo, notificación vieja, de servicio, re-timbre y selectores por id/texto. No necesita ADB/Waydroid.
+*   **Nodos reales de tu pantalla:** `python3 monitor_ergen.py --ui-probe` con la notificación o la app abierta a mano.
+*   **Solo cámara/stream:** desde la UI, la tarjeta **“Timbre Cam”** ejecuta el monitor con `--trigger`.
 
 ## 🆕 v3.5.10 — Detección confiable e IP opcional
 *   **Sin falsos avisos al arrancar:** establece una línea base de notificaciones, ignora las persistentes/de servicio y solo avisa ante un toque nuevo y fresco.
 *   **Persistencia:** recuerda los avisos ya vistos en `~/.config/Fina/doorbell_notif_state.json` (reiniciar Fina no repite el aviso).
 *   **No hace falta configurar la IP:** el toque se detecta por las notificaciones de la app Tuya en Waydroid. La **MAC** es la identidad estable y la IP se resuelve sola cuando el equipo está despierto.
 *   **Asignación desde la UI:** en *Escanear Red* elegí el tipo **Timbre** para guardar su MAC automáticamente.
-
-## 🧪 Pruebas sin tocar el timbre
-*   **Flujo completo (simulado):** `python3 test_doorbell.py` abre el panel/stream, interactúa con Waydroid y cuelga la visita. No requiere que toques el timbre.
-*   **Solo la lógica de detección (offline):** `python3 test_doorbell_parser.py` simula volcados de `dumpsys notification` y verifica línea base, toque nuevo, notificación vieja, de servicio y de estado. No necesita ADB/Waydroid.
-*   **Solo cámara/stream:** desde la UI, la tarjeta **“Timbre Cam”** ejecuta el monitor con `--trigger` (muestra el stream ~3 s).
 
 
 ## 🛠️ Cómo Instalar este Plugin (Modo Manual)

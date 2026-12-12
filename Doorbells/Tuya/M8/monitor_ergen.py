@@ -7,7 +7,9 @@ import logging
 import json
 import re
 import socket
+import unicodedata
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional, Any, List, Dict, Tuple
@@ -34,6 +36,61 @@ IGNORE_KEYWORDS: Tuple[str, ...] = (
 # Retención del estado persistido de notificaciones ya vistas (segundos).
 NOTIF_STATE_MAX_AGE: int = 7 * 24 * 3600
 NOTIF_STATE_MAX_ITEMS: int = 80
+# --- Selectores UI Automator (Plan 2) -------------------------------------
+# Formato: (resource-ids, textos visibles, content-descriptions).
+# Los textos se comparan normalizados (minúsculas, sin acentos).
+ANSWER_SELECTORS: Tuple[List[str], List[str], List[str]] = (
+    [
+        "com.tuya.smart:id/btn_notification_accept",
+        "com.tuya.smart:id/speaker_accept_ll",
+        "com.tuya.smart:id/speaker_accept",
+        "com.tuya.smart:id/ivAnswer",
+        "com.tuya.smart:id/accept_button",
+    ],
+    ["atender", "aceptar", "responder", "contestar", "answer", "accept"],
+    ["atender", "answer"],
+)
+PTT_SELECTORS: Tuple[List[str], List[str], List[str]] = (
+    [
+        "com.tuya.smart:id/ll_single_talk_button",
+        "com.tuya.smart:id/iv_single_talk_icon",
+        "com.tuya.smart:id/camera_full_talk_btn",
+        "com.tuya.smart:id/camera_full_talk_rl",
+        "com.tuya.smart:id/camera_full_talking_btn",
+        "com.tuya.smart:id/cl_press_to_talk_panel",
+    ],
+    [
+        "pulse para hablar", "mantener para hablar", "presionar para hablar",
+        "hold to talk", "push to talk", "talk",
+    ],
+    ["pulse para hablar", "hold to talk", "talk"],
+)
+HANGUP_SELECTORS: Tuple[List[str], List[str], List[str]] = (
+    [
+        "com.tuya.smart:id/tv_doorbell_close",
+        "com.tuya.smart:id/speaker_reject",
+        "com.tuya.smart:id/btn_notification_reject",
+        "com.tuya.smart:id/hang_up_button",
+        "com.tuya.smart:id/ivHangup",
+    ],
+    ["colgar", "cortar", "finalizar", "hang up", "hangup", "reject"],
+    ["colgar", "hang up"],
+)
+# Texto que identifica la fila de la notificación (fallback de toque).
+RING_ROW_SELECTORS: Tuple[List[str], List[str], List[str]] = (
+    [],
+    [
+        "dispositivo llamando", "timbre", "tocan", "tocando", "llamando",
+        "visita", "doorbell", "calling",
+    ],
+    ["dispositivo llamando", "timbre", "doorbell", "calling"],
+)
+UI_DUMP_TMP: str = "/sdcard/fina_ui.xml"
+# Campos usados para fechar una notificación cuando `postTime` viene en 0.
+NOTIF_TIME_FIELDS: Tuple[str, ...] = (
+    "postTime", "when", "mCreationTime", "creationTime",
+    "mUpdateTimeMs", "updateTime", "mRankingTimeMs",
+)
 # Configurar logging profesional INMEDIATO
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 logger = logging.getLogger("DoorbellMonitor")
@@ -46,7 +103,7 @@ def get_waydroid_ip() -> str:
     try:
         # 1. Intentar por comando oficial
         res = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=2)
-        match = re.search(r"IP:\s+([\d\.]+)", res.stdout)
+        match = re.search(r"IP(?: address)?:\s+([\d\.]+)", res.stdout)
         if match: 
             ip = match.group(1)
             logger.info(f"✨ IP de Waydroid detectada (status): {ip}")
@@ -126,7 +183,12 @@ def load_seen_notifications() -> Dict[str, int]:
                 pt: int = int(post_time)
             except (TypeError, ValueError):
                 continue
-            if pt and (now - (pt // 1000)) <= NOTIF_STATE_MAX_AGE:
+            # postTime=0: Tuya no siempre lo publica; se conserva como "visto"
+            # hasta que el monitor pode los IDs que ya no están activos.
+            if pt == 0:
+                out[str(notif_id)] = 0
+                continue
+            if (now - (pt // 1000)) <= NOTIF_STATE_MAX_AGE:
                 out[str(notif_id)] = pt
         return out
     except Exception:
@@ -341,6 +403,469 @@ def speak_local(text: str) -> None:
         logger.warning(f"No se pudo invocar utils.py speak: {e}")
     print(f"(LOG) {text}")
 
+# ---------------------------------------------------------------------------
+# UI Automator: encontrar/tocar nodos por nombre (resource-id / texto / desc)
+# ---------------------------------------------------------------------------
+
+def adb(args: List[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
+    """Ejecuta un comando ADB sobre Waydroid devolviendo texto."""
+    return subprocess.run(
+        ["adb", "-s", WAYDROID_ADB_DEFAULT, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _norm(value: str) -> str:
+    """Normaliza texto para comparar sin depender de acentos/mayúsculas."""
+    if not value:
+        return ""
+    decomposed: str = unicodedata.normalize("NFKD", value)
+    ascii_text: str = decomposed.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", ascii_text).strip().lower()
+
+
+def ensure_screen_awake() -> None:
+    """Despierta y mantiene encendida la pantalla de Android (sin coordenadas)."""
+    try:
+        adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=3)
+        adb(["shell", "wm", "dismiss-keyguard"], timeout=3)
+        adb(["shell", "svc", "power", "stayon", "true"], timeout=3)
+    except Exception as e:
+        logger.debug(f"No se pudo despertar la pantalla: {e}")
+
+
+def expand_notifications() -> None:
+    """Abre el panel de notificaciones (más fiable que las heads-up)."""
+    try:
+        adb(["shell", "cmd", "statusbar", "expand-notifications"], timeout=3)
+    except Exception:
+        pass
+
+
+def collapse_notifications() -> None:
+    """Cierra el panel de notificaciones."""
+    try:
+        adb(["shell", "cmd", "statusbar", "collapse"], timeout=3)
+    except Exception:
+        pass
+
+
+def ui_dump(timeout: float = 6.0) -> Optional[str]:
+    """Volca la jerarquía de UI con UI Automator y devuelve el XML.
+
+    Reintenta con `--compressed` (la animación de la notificación puede romper
+    el primer intento). Devuelve None si no fue posible.
+    """
+    for attempt in range(2):
+        try:
+            args: List[str] = ["shell", "uiautomator", "dump"]
+            if attempt == 1:
+                args.append("--compressed")
+            args.append(UI_DUMP_TMP)
+            res = adb(args, timeout=timeout)
+            if "dumped to" not in (res.stdout + res.stderr).lower() and res.returncode != 0:
+                continue
+            read = adb(["shell", "cat", UI_DUMP_TMP], timeout=timeout)
+            xml: str = (read.stdout or "").strip()
+            if xml.startswith("<") and "<hierarchy" in xml:
+                return xml
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return None
+
+
+def parse_nodes(xml: str) -> List[Dict[str, Any]]:
+    """Convierte el XML de UI Automator en una lista de nodos con área válida."""
+    nodes: List[Dict[str, Any]] = []
+    if not xml:
+        return nodes
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return nodes
+    for elem in root.iter("node"):
+        bounds: str = elem.attrib.get("bounds", "")
+        match = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+        if not match:
+            continue
+        x1, y1, x2, y2 = (int(v) for v in match.groups())
+        if x2 <= x1 or y2 <= y1:
+            continue
+        nodes.append({
+            "id": elem.attrib.get("resource-id", "") or "",
+            "text": elem.attrib.get("text", "") or "",
+            "desc": elem.attrib.get("content-desc", "") or "",
+            "class": elem.attrib.get("class", "") or "",
+            "package": elem.attrib.get("package", "") or "",
+            "bounds": bounds,
+            "rect": (x1, y1, x2, y2),
+        })
+    return nodes
+
+
+def node_center(node: Dict[str, Any]) -> Tuple[int, int]:
+    x1, y1, x2, y2 = node["rect"]
+    return ((x1 + x2) // 2, (y1 + y2) // 2)
+
+
+def find_node(
+    xml: str, selectors: Tuple[List[str], List[str], List[str]]
+) -> Optional[Dict[str, Any]]:
+    """Busca un nodo por resource-id, content-desc o texto visible.
+
+    Prioriza resource-id (estable entre idiomas) y luego etiquetas visibles.
+    """
+    ids, texts, descs = selectors
+    nodes: List[Dict[str, Any]] = parse_nodes(xml)
+
+    if ids:
+        for node in nodes:
+            rid: str = node["id"]
+            if rid and any(sel in rid for sel in ids):
+                return node
+    if descs:
+        for node in nodes:
+            label: str = _norm(node["text"] + " " + node["desc"])
+            if any(_norm(sel) in label for sel in descs):
+                return node
+    if texts:
+        for node in nodes:
+            label = _norm(node["text"] + " " + node["desc"])
+            if any(_norm(sel) in label for sel in texts):
+                return node
+    return None
+
+
+def tap_node(node: Dict[str, Any]) -> None:
+    x, y = node_center(node)
+    logger.info(
+        f"[UI] Tocado nodo id={node['id'] or '—'} texto={node['text']!r} "
+        f"bounds={node['bounds']} → ({x},{y})"
+    )
+    try:
+        adb(["shell", "input", "tap", str(x), str(y)], timeout=4)
+    except Exception as e:
+        logger.warning(f"[UI] Falló el tap en ({x},{y}): {e}")
+
+
+def tap_screen(rx: float, ry: float) -> None:
+    """Toca una posición relativa (0..1) de la pantalla."""
+    width, height = screen_size()
+    try:
+        adb(["shell", "input", "tap", str(int(width * rx)), str(int(height * ry))], timeout=4)
+    except Exception:
+        pass
+
+
+def screen_size() -> Tuple[int, int]:
+    try:
+        res = adb(["shell", "wm", "size"], timeout=3)
+        match = re.search(r"(\d+)x(\d+)", res.stdout or "")
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    except Exception:
+        pass
+    return (450, 820)
+
+
+def focused_activity() -> str:
+    try:
+        res = adb(["shell", "dumpsys", "window", "windows"], timeout=4)
+        match = re.search(r"mCurrentFocus=(\S+)", res.stdout or "")
+        return match.group(1) if match else ""
+    except Exception:
+        return ""
+
+
+def save_ui_diagnostics(tag: str, xml: Optional[str], extra: str = "") -> Optional[str]:
+    """Guarda dump + ventana activa para ajustar selectores con datos reales."""
+    try:
+        day: str = time.strftime("%Y-%m-%d")
+        folder: str = os.path.join(
+            str(Path.home()), ".config", "Fina", "Logs", day,
+            f"doorbell_ui_{time.strftime('%H-%M-%S')}_{tag}",
+        )
+        os.makedirs(folder, exist_ok=True)
+        if xml:
+            with open(os.path.join(folder, "ui.xml"), "w", encoding="utf-8") as f:
+                f.write(xml)
+        with open(os.path.join(folder, "contexto.txt"), "w", encoding="utf-8") as f:
+            f.write(f"tag={tag}\nfocus={focused_activity()}\n{extra}\n")
+        logger.info(f"[UI] Diagnóstico guardado en {folder}")
+        return folder
+    except Exception as e:
+        logger.debug(f"No se pudo guardar el diagnóstico UI: {e}")
+        return None
+
+
+def wait_for_node(
+    selectors: Tuple[List[str], List[str], List[str]],
+    timeout: float = 12.0,
+    interval: float = 1.0,
+) -> Optional[Dict[str, Any]]:
+    """Espera hasta que aparezca un nodo (p. ej. el PTT tras conectar)."""
+    deadline: float = time.time() + timeout
+    while time.time() < deadline:
+        xml: Optional[str] = ui_dump()
+        if xml:
+            node: Optional[Dict[str, Any]] = find_node(xml, selectors)
+            if node:
+                return node
+        time.sleep(interval)
+    return None
+
+
+def answer_doorbell() -> bool:
+    """Atiende la llamada tocando el nodo 'Atender' (con fallbacks)."""
+    ensure_screen_awake()
+
+    # 1) Intento directo sobre la ventana activa / heads-up.
+    xml: Optional[str] = ui_dump()
+    if xml:
+        node: Optional[Dict[str, Any]] = find_node(xml, ANSWER_SELECTORS)
+        if node:
+            logger.info("[UI] Nodo 'Atender' encontrado en la ventana activa.")
+            tap_node(node)
+            return True
+
+    # 2) Panel de notificaciones (más estable que las heads-up).
+    logger.info("[UI] 'Atender' no visible; abriendo panel de notificaciones...")
+    expand_notifications()
+    time.sleep(1.5)
+    xml = ui_dump()
+    if xml:
+        node = find_node(xml, ANSWER_SELECTORS)
+        if node:
+            logger.info("[UI] Nodo 'Atender' encontrado en el panel de notificaciones.")
+            tap_node(node)
+            time.sleep(0.5)
+            collapse_notifications()
+            return True
+
+        # 2b) Fallback: tocar la esquina inferior derecha de la fila del timbre.
+        row: Optional[Dict[str, Any]] = find_node(xml, RING_ROW_SELECTORS)
+        if row:
+            x1, y1, x2, y2 = row["rect"]
+            tx: int = x2 - max(20, (x2 - x1) // 6)
+            ty: int = (y1 + y2) // 2
+            logger.warning(f"[UI] Fila de timbre encontrada; tap de respaldo en ({tx},{ty}).")
+            save_ui_diagnostics("answer_row_fallback", xml, f"tap=({tx},{ty})")
+            try:
+                adb(["shell", "input", "tap", str(tx), str(ty)], timeout=4)
+            except Exception:
+                pass
+            time.sleep(0.5)
+            collapse_notifications()
+            return True
+
+    save_ui_diagnostics("answer_failed", xml, "No se encontró el nodo 'Atender'.")
+    collapse_notifications()
+
+    # 3) Último recurso: proporción histórica (72%/19%) con aviso.
+    logger.warning("[UI] Sin nodo 'Atender'; usando coordenada de respaldo 72%/19%.")
+    tap_screen(0.72, 0.19)
+    return False
+
+
+def start_press(node: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Inicia un press-and-hold determinista sobre el nodo (PTT)."""
+    x, y = node_center(node)
+    try:
+        res = adb(["shell", "input", "motionevent", "DOWN", str(x), str(y)], timeout=4)
+        if res.returncode == 0:
+            logger.info(f"[UI] PTT presionado (motionevent DOWN) en ({x},{y}).")
+            return {"mode": "motionevent", "x": x, "y": y}
+    except Exception:
+        pass
+    logger.warning("[UI] input motionevent no disponible; usando swipe largo en segundo plano.")
+    try:
+        proc = subprocess.Popen([
+            "adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "swipe",
+            str(x), str(y), str(x), str(y), "15000",
+        ])
+        return {"mode": "swipe", "proc": proc, "x": x, "y": y}
+    except Exception as e:
+        logger.error(f"[UI] No se pudo iniciar el PTT: {e}")
+        return None
+
+
+def end_press(token: Optional[Dict[str, Any]]) -> None:
+    """Suelta el PTT iniciado con `start_press`."""
+    if not token:
+        return
+    x, y = token.get("x", 0), token.get("y", 0)
+    try:
+        if token.get("mode") == "motionevent":
+            adb(["shell", "input", "motionevent", "UP", str(x), str(y)], timeout=4)
+        else:
+            proc = token.get("proc")
+            if proc and proc.poll() is None:
+                proc.terminate()
+            # Limpieza: si el swipe dejó el DOWN pegado, forzamos el UP.
+            try:
+                adb(["shell", "input", "motionevent", "UP", str(x), str(y)], timeout=3)
+            except Exception:
+                pass
+    except Exception as e:
+        logger.debug(f"[UI] Error soltando el PTT: {e}")
+    logger.info("[UI] PTT soltado.")
+
+
+def hang_up_doorbell() -> bool:
+    """Cuelga la llamada tocando el nodo 'Colgar' (con fallbacks)."""
+    ensure_screen_awake()
+
+    for attempt in range(2):
+        xml: Optional[str] = ui_dump()
+        if xml:
+            node: Optional[Dict[str, Any]] = find_node(xml, HANGUP_SELECTORS)
+            if node:
+                logger.info("[UI] Nodo 'Colgar' encontrado.")
+                tap_node(node)
+                return True
+        if attempt == 0:
+            # Los controles de Tuya se ocultan: un toque central los muestra.
+            logger.info("[UI] Controles ocultos; tocando el centro para mostrarlos...")
+            tap_screen(0.66, 0.49)
+            time.sleep(0.6)
+
+    logger.info("[UI] 'Colgar' no visible; abriendo panel de notificaciones...")
+    expand_notifications()
+    time.sleep(1.5)
+    xml = ui_dump()
+    if xml:
+        node = find_node(xml, HANGUP_SELECTORS)
+        if node:
+            logger.info("[UI] Nodo 'Colgar' encontrado en el panel de notificaciones.")
+            tap_node(node)
+            time.sleep(0.5)
+            collapse_notifications()
+            return True
+
+    save_ui_diagnostics("hangup_failed", xml, "No se encontró el nodo 'Colgar'.")
+    collapse_notifications()
+
+    logger.warning("[UI] Sin nodo 'Colgar'; usando coordenada de respaldo (360,760).")
+    try:
+        adb(["shell", "input", "tap", "360", "760"], timeout=4)
+    except Exception:
+        pass
+    return False
+
+
+def cleanup_tuya() -> None:
+    """Fuerza el cierre de Tuya y vuelve al Home de Android."""
+    try:
+        adb(["shell", "am", "force-stop", "com.tuya.smart"], timeout=5)
+        adb(["shell", "input", "keyevent", "KEYCODE_HOME"], timeout=4)
+    except Exception:
+        pass
+
+
+def ring_answer_flow() -> None:
+    """Flujo completo por nodos: atender → PTT + voz → colgar."""
+    answered: bool = answer_doorbell()
+
+    ptt_node: Optional[Dict[str, Any]] = wait_for_node(PTT_SELECTORS, timeout=12 if answered else 6)
+    token: Optional[Dict[str, Any]] = None
+    if ptt_node:
+        logger.info(f"[UI] PTT encontrado: id={ptt_node['id'] or '—'} bounds={ptt_node['bounds']}")
+        token = start_press(ptt_node)
+        time.sleep(1.5)  # margen para que Android abra el micrófono
+        route_virtual_mic()
+    else:
+        save_ui_diagnostics("ptt_failed", ui_dump(), "No se encontró el nodo del PTT.")
+
+    h: int = int(time.strftime("%H"))
+    saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
+    mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
+
+    logger.info(f"🗣️ Fina: '{mensaje}'")
+    api_notify("state", {"status": "speaking", "process": mensaje})
+
+    os.environ["PULSE_SINK"] = VIRTUAL_SINK_NAME
+    try:
+        speak_local(mensaje)
+    except Exception:
+        pass
+    finally:
+        os.environ.pop("PULSE_SINK", None)
+
+    time.sleep(1.0)
+    end_press(token)
+
+    logger.info("⏳ Esperando 20s para estabilizar y luego colgar...")
+    time.sleep(20)
+
+    logger.info("🔴 Finalizando llamada...")
+    hang_up_doorbell()
+
+    logger.info("🧹 Limpiando Waydroid (Kill App + Home)...")
+    time.sleep(1)
+    cleanup_tuya()
+
+    logger.info("📡 Notificando colgado a la interfaz...")
+    api_notify("command", {"name": "doorbell-hangup", "payload": {}})
+    print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
+    logger.info("✅ Ciclo de timbre completado exitosamente.")
+
+
+def route_virtual_mic() -> None:
+    """Enruta la captura de audio de Waydroid al monitor del sink virtual."""
+    try:
+        virtual_source: str = subprocess.check_output(
+            "LC_ALL=C pactl list short sources | grep 'FinaVoice.monitor' | cut -f1",
+            shell=True,
+        ).decode().strip()
+        output: str = subprocess.check_output(
+            "LC_ALL=C pactl list source-outputs", shell=True
+        ).decode()
+        waydroid_id: Optional[str] = None
+        if "Waydroid" in output:
+            for block in re.split(r"(?:Source Output|Salida de fuente) #", output):
+                if "Waydroid" in block:
+                    waydroid_id = block.split("\n")[0].strip()
+                    break
+        if waydroid_id and virtual_source:
+            subprocess.run(
+                f"pactl move-source-output {waydroid_id} {virtual_source}",
+                shell=True,
+                capture_output=True,
+            )
+    except Exception:
+        pass
+
+
+def ui_probe() -> None:
+    """Modo diagnóstico: lista los nodos visibles sin tocar el timbre."""
+    logger.info("🧪 [UI-PROBE] Volcando la jerarquía de UI actual...")
+    get_waydroid_ip()
+    try:
+        subprocess.run(["adb", "connect", WAYDROID_ADB_DEFAULT], capture_output=True, timeout=5) # type: ignore
+    except Exception:
+        pass
+    ensure_screen_awake()
+    xml: Optional[str] = ui_dump(timeout=8)
+    if not xml:
+        logger.error("❌ No se pudo obtener el dump (¿Waydroid corriendo?).")
+        sys.exit(1)
+
+    nodes: List[Dict[str, Any]] = parse_nodes(xml)
+    for node in nodes:
+        if not (node["id"] or node["text"] or node["desc"]):
+            continue
+        print(
+            f"[UI] id={node['id'] or '—'} text={node['text']!r} "
+            f"desc={node['desc']!r} bounds={node['bounds']} class={node['class']}"
+        )
+    folder: Optional[str] = save_ui_diagnostics("probe", xml, f"nodos={len(nodes)}")
+    logger.info(f"🧪 [UI-PROBE] {len(nodes)} nodos. Dump en {folder}")
+    sys.exit(0)
+
+
 def ensure_infrastructure() -> bool:
     """Asegura que Waydroid y Weston estén operativos de forma robusta"""
     get_waydroid_ip() # Refrescamos IP por si cambió o se activó tarde
@@ -384,32 +909,26 @@ def ensure_infrastructure() -> bool:
                 return False
 
             time.sleep(5)
-            # Desbloqueo y pre-calentamiento
-            subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "keyevent", "224"], capture_output=True) # type: ignore
-            subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "wm", "dismiss-keyguard"], capture_output=True) # type: ignore
+            # Desbloqueo y pre-calentamiento (sin coordenadas: headless).
+            ensure_screen_awake()
             subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "am", "start", "-n", "com.tuya.smart/com.smart.ThingSplashActivity"], capture_output=True) # type: ignore
             time.sleep(5)
             subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "keyevent", "3"], capture_output=True) # type: ignore
-            
+
             # Lanzar Streamer
             streamer_p: Optional[str] = find_script("streamer.py")
             if streamer_p:
                 proj_root = find_project_root()
                 subprocess.Popen(
-                    [sys.executable, streamer_p], 
-                    stdout=subprocess.DEVNULL, 
-                    stderr=subprocess.DEVNULL, 
+                    [sys.executable, streamer_p],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
         else:
-            # Si ya está vivo, dar una señal de vida (activar ventana con swipe despertador y volver)
-            logger.info("✅ Infraestructura detectada activa. Re-activando visibilidad con despertar visual (ADB)...")
-            # xdotool trae al frente, ADB hace el swipe pequeño (100px)
-            subprocess.run("WID=$(xdotool search --class 'weston' | head -n 1); [ -n \"$WID\" ] && { xdotool windowmap \"$WID\" windowactivate \"$WID\" windowraise \"$WID\"; }", shell=True)
-            time.sleep(1.0) # Esperar a que Weston tome foco
-            subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "swipe", "300", "410", "200", "410", "300"], capture_output=True)
-            time.sleep(2.0)
-            subprocess.run("WID=$(xdotool search --class 'weston' | head -n 1); [ -n \"$WID\" ] && xdotool windowunmap \"$WID\"", shell=True)
+            # Si ya está vivo, solo aseguramos pantalla despierta y encendida.
+            logger.info("✅ Infraestructura detectada activa. Asegurando pantalla despierta...")
+            ensure_screen_awake()
             
         return True
     except Exception as e:
@@ -459,8 +978,29 @@ def is_service_notification(block: str) -> bool:
     # FLAG_ONGOING_EVENT (0x2) | FLAG_FOREGROUND_SERVICE (0x40)
     return bool(flags & 0x2 or flags & 0x40)
 
+def notification_timestamp(block: str) -> int:
+    """Obtiene una marca temporal (ms) de la notificación.
+
+    Tuya no siempre publica `postTime` (a veces `postTime=0`), lo que hacía que
+    un toque real se descartara. Se prueban otros campos del volcado antes de
+    darlo por desconocido.
+    """
+    for field in NOTIF_TIME_FIELDS:
+        match = re.search(rf"\b{field}=(\d+)", block)
+        if not match:
+            continue
+        try:
+            value: int = int(match.group(1))
+        except ValueError:
+            continue
+        if value <= 0:
+            continue
+        # Valores en segundos se convierten a milisegundos.
+        return value if value > 1_000_000_000_000 else value * 1000
+    return 0
+
 def list_ring_notifications(raw: str) -> Dict[str, Tuple[int, str]]:
-    """Devuelve {id: (postTime_ms, texto)} de notificaciones de timbre activas."""
+    """Devuelve {id: (timestamp_ms, texto)} de notificaciones de timbre activas."""
     if not raw:
         return {}
     # La sección de archivo contiene notificaciones viejas ya descartadas.
@@ -484,9 +1024,14 @@ def list_ring_notifications(raw: str) -> Dict[str, Tuple[int, str]]:
         if not any(keyword in text for keyword in RING_KEYWORDS):
             continue
         key_match = re.search(r"key=([^\s\)]+)", block)
-        time_match = re.search(r"postTime=(\d+)", block)
-        post_time: int = int(time_match.group(1)) if time_match else 0
-        notif_id: str = f"{key_match.group(1) if key_match else 'tuya'}:{post_time}"
+        post_time: int = notification_timestamp(block)
+        key: str = key_match.group(1) if key_match else "tuya"
+        if post_time:
+            notif_id: str = f"{key}:{post_time}"
+        else:
+            # Sin reloj fiable: la clave sola identifica la notificación
+            # (la novedad respecto de la línea base es la que dispara).
+            notif_id = f"{key}:sinhora"
         found[notif_id] = (post_time, text.strip())
     return found
 
@@ -495,8 +1040,11 @@ def check_tuya_ring_notification(
 ) -> Tuple[bool, Dict[str, int], bool, str]:
     """Detecta un toque nuevo de Tuya evitando notificaciones previas o de servicio.
 
-    La primera lectura válida se usa como línea base (nunca dispara), y solo una
-    notificación nueva con postTime fresco se considera un toque real.
+    La primera lectura válida se usa como línea base (nunca dispara). Después,
+    una notificación nueva y fresca se considera un toque real. Si Tuya no
+    publica una hora (`postTime=0`), el simple hecho de ser nueva dispara.
+    Los IDs que dejan de estar activos se podan para permitir re-timbrar con la
+    misma clave.
     """
     raw: str = read_notification_dump()
     if not raw:
@@ -519,16 +1067,23 @@ def check_tuya_ring_notification(
     for notif_id, (post_time, notif_text) in found.items():
         if notif_id in seen:
             continue
-        if not post_time or (now_ms - post_time) > RING_FRESH_MS:
+        if post_time and (now_ms - post_time) > RING_FRESH_MS:
+            # Nueva pero vieja: se registra como vista y no dispara.
             continue
         ring = True
         matched_text = notif_text
+        if not post_time:
+            logger.info("🕒 Notificación sin postTime: se dispara por ser nueva.")
         break
 
-    previous_len = len(seen)
+    previous: Dict[str, int] = dict(seen)
     for notif_id, (post_time, _) in found.items():
         seen[notif_id] = post_time
-    if len(seen) != previous_len:
+    # Podar IDs que ya no están activos: permite que el mismo timbre vuelva a
+    # disparar en la próxima visita aunque Tuya reutilice la clave.
+    for stale_id in [k for k in seen if k not in found]:
+        seen.pop(stale_id, None)
+    if seen != previous:
         save_seen_notifications(seen)
     return ring, seen, True, matched_text
 
@@ -622,95 +1177,18 @@ def monitor_loop() -> None:
                         logger.info(f"📩 Texto detectado: {notif_text[:140]}")
                     if (now - last_trigger) > 60:
                         last_trigger = now
-                        speak_local("Alguien toca el timbre.")
+                        # La voz la emite la integración al recibir `doorbell-ring`
+                        # (evita el doble aviso). Aquí solo se notifica el evento.
                         api_notify("command", {"name": "doorbell-ring", "payload": {}})
                         print(json.dumps({"type": "event", "name": "doorbell-ring", "payload": {}}), flush=True)
 
-                        # Atender vía Waydroid
-                        subprocess.run(["adb", "connect", WAYDROID_ADB_DEFAULT], capture_output=True, timeout=5) # type: ignore
-                        # 🟢 MOSTRAR (3 Segundos) para identificación visual + Swipe largo (despertador)
-                        logger.info("🖥️ Trayendo stream al frente (3s) con despertar visual...")
-                        # Unificamos todo en una secuencia para precisión total (ADB Swipe)
-                        subprocess.run("WID=$(xdotool search --class 'weston' | head -n 1); [ -n \"$WID\" ] && { xdotool windowmap \"$WID\" windowactivate \"$WID\" windowraise \"$WID\"; }", shell=True)
-                        time.sleep(1.0)
-                        subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "swipe", "300", "410", "200", "410", "300"], capture_output=True)
-                        time.sleep(2.0)
-                        subprocess.run("WID=$(xdotool search --class 'weston' | head -n 1); [ -n \"$WID\" ] && xdotool windowunmap \"$WID\"", shell=True)
-                        
-                        # Simular atención
-                        time.sleep(2)
-                        for _ in range(2):
-                            subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "tap", "325", "157"], capture_output=True) # type: ignore
-                            time.sleep(1)
-                        
-                        # Comunicación (TTS)
-                        # A. PTT (Presionar para hablar)
-                        ptt_process = None
+                        # Atender, hablar y colgar por NOMBRE DE NODO (UI Automator).
                         try:
-                            # Iniciar PTT (Swipe largo para mantener presionado)
-                            ptt_process = subprocess.Popen(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "swipe", "228", "643", "228", "643", "10000"])
-                            time.sleep(1.5) # Margen para que Android abra el micro
-                            
-                            # Enrutamiento de audio (Intento rápido)
-                            try:
-                                virtual_source = subprocess.check_output("LC_ALL=C pactl list short sources | grep 'FinaVoice.monitor' | cut -f1", shell=True).decode().strip()
-                                output = subprocess.check_output("LC_ALL=C pactl list source-outputs", shell=True).decode()
-                                waydroid_id = None
-                                if "Waydroid" in output:
-                                    for b in re.split(r"(?:Source Output|Salida de fuente) #", output):
-                                        if "Waydroid" in b:
-                                            waydroid_id = b.split("\n")[0].strip()
-                                            break
-                                if waydroid_id and virtual_source:
-                                    subprocess.run(f"pactl move-source-output {waydroid_id} {virtual_source}", shell=True)
-                            except Exception: pass
+                            subprocess.run(["adb", "connect", WAYDROID_ADB_DEFAULT], capture_output=True, timeout=5) # type: ignore
+                            ring_answer_flow()
                         except Exception as e:
-                            logger.warning(f"⚠️ Error iniciando PTT: {e}")
+                            logger.error(f"❌ Error en el flujo de timbre: {e}")
 
-                        # B. HABLAR (La frase de Fina)
-                        h = int(time.strftime("%H"))
-                        saludo = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
-                        mensaje = f"{saludo}. En unos segundos serás atendido. Gracias."
-                        
-                        logger.info(f"🗣️ Fina: '{mensaje}'")
-                        
-                        api_notify("state", {"status": "speaking", "process": mensaje})
-
-                        # TTS Real
-                        os.environ["PULSE_SINK"] = VIRTUAL_SINK_NAME
-                        try: speak_local(mensaje)
-                        except Exception: pass
-                        finally:
-                            os.environ.pop("PULSE_SINK", None)
-                        
-                        # C. FINALIZAR VOZ
-                        time.sleep(1.0) # Buffer
-                        if ptt_process: ptt_process.terminate()
-                        logger.info("👆 PTT Soltado.")
-
-                        # 8. ESPERAR Y COLGAR
-                        logger.info("⏳ Esperando 20s para estabilizar y luego colgar...")
-                        time.sleep(20)
-
-                        # 6. COLGAR Y CERRAR (SIEMPRE se ejecuta)
-                        logger.info("🔴 Finalizando llamada...")
-                        # 1. Toque en el centro para despertar los controles de Tuya
-                        subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "tap", "300", "400"], capture_output=True) # type: ignore
-                        time.sleep(0.5)
-                        # 2. Toque en el botón ROJO de colgar (Abajo a la derecha)
-                        subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "tap", "360", "760"], capture_output=True) # type: ignore
-                        
-                        logger.info("🧹 Limpiando Waydroid (Kill App + Home)...")
-                        time.sleep(1) # Pequeña pausa para que procese el colgado
-                        subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "am", "force-stop", "com.tuya.smart"], capture_output=True) # type: ignore
-                        subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "keyevent", "KEYCODE_HOME"], capture_output=True) # type: ignore
-                        
-                        # Notificar Cierre a Fina (API + Stdout)
-                        logger.info("📡 Notificando colgado a la interfaz...")
-                        api_notify("command", {"name": "doorbell-hangup", "payload": {}})
-                        print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
-                        logger.info("✅ Ciclo de timbre completado exitosamente.")
-                        
                         # Cooldown para no repetir
                         last_trigger = time.time()
                         logger.info("⏳ Iniciando cooldown de 60s...")
@@ -741,28 +1219,39 @@ def monitor_loop() -> None:
 
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) > 1 and sys.argv[1] == "--trigger":
+    mode: str = sys.argv[1] if len(sys.argv) > 1 else ""
+
+    if mode == "--ui-probe":
+        ui_probe()
+
+    if mode == "--hangup":
+        logger.info("⚡ [HANGUP] Colgado solicitado (por nodo de UI).")
+        get_waydroid_ip()
+        try:
+            subprocess.run(["adb", "connect", WAYDROID_ADB_DEFAULT], capture_output=True, timeout=5) # type: ignore
+        except Exception:
+            pass
+        hang_up_doorbell()
+        cleanup_tuya()
+        logger.info("✅ Colgado por nodo completado.")
+        sys.exit(0)
+
+    if mode == "--trigger":
         logger.info("⚡ [TRIGGER] Activación manual solicitada desde la UI.")
-        
+
         # Solo lanzar infra si realmente no existe (Check flexible)
         check_proc = subprocess.run("pgrep -f 'weston.*config'", shell=True, capture_output=True)
         if check_proc.returncode != 0:
             logger.info("⚠️ Infraestructura no detectada. Activando proactivamente...")
             ensure_infrastructure()
-        
-        # 🟢 TRAER AL FRENTE (3 Segundos) + Swipe largo (despierta el stream)
-        logger.info("🖥️ Mostrando stream al frente (3s) con despertar visual...")
-        # 🟢 TRAER AL FRENTE (3 Segundos) + Swipe pequeño vía ADB
-        logger.info("🖥️ Mostrando stream al frente (3s) con despertar visual (ADB)...")
-        subprocess.run("WID=$(xdotool search --class 'weston' | head -n 1); [ -n \"$WID\" ] && { xdotool windowmap \"$WID\" windowactivate \"$WID\" windowraise \"$WID\"; }", shell=True) 
-        time.sleep(1.0)
-        subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "swipe", "300", "410", "200", "410", "300"], capture_output=True)
-        time.sleep(2.0)
-        subprocess.run("WID=$(xdotool search --class 'weston' | head -n 1); [ -n \"$WID\" ] && xdotool windowunmap \"$WID\"", shell=True)
-        
+
+        # Stream con Weston headless: solo despertar la pantalla de Android.
+        logger.info("🖥️ Despertando pantalla para el stream...")
+        ensure_screen_awake()
+
         # Notificar a la UI
         api_notify("state", {"process": "Stream en curso...".upper()})
-        
+
         sys.exit(0)
 
     try:

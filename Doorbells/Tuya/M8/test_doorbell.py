@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 import os
 import subprocess
+import sys
 import time
 import json
 import re
 from typing import Optional, Dict, Any, List
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import monitor_ergen as mon  # noqa: E402  (helpers de UI Automator)
 
 # Configuración Base
 WAYDROID_ADB_DEFAULT: str = "127.0.0.1:5555"
@@ -59,34 +63,35 @@ def simulate_doorbell_sequence() -> None:
     # 1. Preparar ADB
     log_event("🥷 Activando conexión ADB...")
     subprocess.run(["adb", "connect", waydroid_target], capture_output=True, timeout=5) # type: ignore
-    
+    mon.WAYDROID_ADB_DEFAULT = waydroid_target
+
     # 2. Debug visual
     list_system_windows()
-    
-    # 3. Traer interfaz al frente
-    log_event("📈 Enfocando Waydroid (Limpiando KDocker)...")
-    subprocess.run(["pkill", "-f", "kdocker"], capture_output=True) # type: ignore
-    time.sleep(1)
-    subprocess.run("xdotool search --class 'weston' windowmap windowactivate", shell=True) # type: ignore
-    
-    # 4. Interactuar con UI Android
+
+    # 3. Despertar pantalla y atender por NODO (UI Automator)
     log_event("⚡ Despertando pantalla Android...")
-    subprocess.run(["adb", "-s", waydroid_target, "shell", "input", "swipe", "300", "400", "305", "405", "50"], capture_output=True) # type: ignore
-    subprocess.run(["adb", "-s", waydroid_target, "shell", "input", "keyevent", "224"], capture_output=True) # type: ignore
-    subprocess.run(["adb", "-s", waydroid_target, "shell", "wm", "dismiss-keyguard"], capture_output=True) # type: ignore
-    
+    mon.ensure_screen_awake()
+
     log_event("⏳ Esperando aparición de interfaz (3s)...")
     time.sleep(3)
-    
-    log_event("👉 Toque de atención...")
-    subprocess.run(["adb", "-s", waydroid_target, "shell", "input", "tap", "325", "157"], capture_output=True) # type: ignore
-    
-    log_event("⏳ Estabilizando flujo de video (3s)...")
-    time.sleep(3)
-    
-    log_event("📉 Minimizando Waydroid al Tray...")
-    subprocess.run("xdotool search --class 'weston' | head -n1 | xargs -I {} kdocker -w {} -q -i /usr/share/icons/breeze-dark/status/32/rotation-locked-portrait.svg &", shell=True) # type: ignore
-    
+
+    log_event("👉 Tocando el nodo 'Atender'...")
+    if mon.answer_doorbell():
+        log_event("✅ 'Atender' tocado por nodo.")
+    else:
+        log_event("⚠️ No se encontró el nodo 'Atender'; se usó el respaldo.")
+
+    # 4. Push-to-talk por NODO
+    log_event("⏳ Esperando el nodo del PTT (hasta 12s)...")
+    ptt_node: Optional[Dict[str, Any]] = mon.wait_for_node(mon.PTT_SELECTORS, timeout=12)
+    if ptt_node:
+        log_event(f"👆 PTT encontrado: {ptt_node['id'] or ptt_node['desc']}")
+        token = mon.start_press(ptt_node)
+        time.sleep(2.0)
+        mon.end_press(token)
+    else:
+        log_event("⚠️ No se encontró el nodo del PTT.")
+
     # 5. Feedback de Voz
     log_event("🗣️ Fina: 'Iniciando protocolo de atención automática.'")
     try:
@@ -97,20 +102,20 @@ def simulate_doorbell_sequence() -> None:
             pass
     except Exception:
         pass
-    
-    # 6. Espera y Finalización
+
+    # 6. Espera y Finalización por NODO
     log_event("⏳ Simulación de duración de llamada (15s)...")
     time.sleep(15)
-    
-    log_event("🔴 Finalizando llamada (Botón Rojo)...")
-    subprocess.run(["adb", "-s", waydroid_target, "shell", "input", "tap", "300", "400"], capture_output=True) # type: ignore
-    time.sleep(0.5)
-    subprocess.run(["adb", "-s", waydroid_target, "shell", "input", "tap", "360", "760"], capture_output=True) # type: ignore
-    
+
+    log_event("🔴 Finalizando llamada (nodo 'Colgar')...")
+    if mon.hang_up_doorbell():
+        log_event("✅ 'Colgar' tocado por nodo.")
+    else:
+        log_event("⚠️ No se encontró el nodo 'Colgar'; se usó el respaldo.")
+
     log_event("🧹 Limpiando recursos y volviendo a Home...")
     time.sleep(1)
-    subprocess.run(["adb", "-s", waydroid_target, "shell", "am", "force-stop", "com.tuya.smart"], capture_output=True) # type: ignore
-    subprocess.run(["adb", "-s", waydroid_target, "shell", "input", "keyevent", "KEYCODE_HOME"], capture_output=True) # type: ignore
+    mon.cleanup_tuya()
     
     log_event("✅ Simulación completada con éxito.")
     print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)

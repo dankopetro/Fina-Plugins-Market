@@ -1,72 +1,106 @@
 #!/usr/bin/env python3
-import subprocess
-import os
-import sys
-import socket
+"""Colgar el timbre de Tuya.
+
+Prioriza el colgado por NOMBRE DE NODO (UI Automator) delegando en
+`monitor_ergen.py --hangup`, que busca `tv_doorbell_close`, `speaker_reject` o
+`btn_notification_reject` ("Colgar"). Si el monitor no está disponible, usa la
+coordenada histórica como último recurso.
+"""
 import json
-import time
+import os
 import re
-from typing import Optional, Dict, Any, List
+import socket
+import subprocess
+import sys
+import time
+from typing import Any, Dict, Optional
 
 # Configuración Ergen
 UDP_IP: str = "127.0.0.1"
 UDP_PORT: int = 5555
 DEFAULT_IP: str = "127.0.0.1:5555"
 
-# Coordenadas ajustadas a ventana de Timbre
+# Coordenadas históricas (solo fallback si no hay UI Automator).
 BTN_HANGUP_X: int = 360
-BTN_HANGUP_Y: int = 760 
+BTN_HANGUP_Y: int = 760
+
 
 def find_waydroid_ip() -> str:
-    """Busca dinámicamente la IP asignada a Waydroid"""
+    """Busca dinámicamente la IP asignada a Waydroid."""
     try:
-        status_out: str = subprocess.check_output(["waydroid", "status"], text=True, timeout=5) # type: ignore
-        # Captura la IP completa 192.168.x.x en un único grupo
-        ip_match = re.search(r"IP address:\s+(192\.168\.\d+\.\d+)", status_out)
+        status_out: str = subprocess.check_output(["waydroid", "status"], text=True, timeout=5)  # type: ignore
+        ip_match = re.search(r"IP(?: address)?:\s+((?:\d+\.){3}\d+)", status_out)
         if ip_match:
             return f"{ip_match.group(1)}:5555"
     except Exception:
         pass
     return DEFAULT_IP
 
+
 def emit_event(data: Dict[str, Any]) -> None:
-    """Notifica eventos al sistema Ergen vía UDP"""
+    """Notifica eventos al sistema Ergen vía UDP."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            msg: str = json.dumps(data)
-            sock.sendto(msg.encode(), (UDP_IP, UDP_PORT))
+            sock.sendto(json.dumps(data).encode(), (UDP_IP, UDP_PORT))
     except Exception:
         pass
 
+
+def find_monitor() -> Optional[str]:
+    """Localiza `monitor_ergen.py` junto a este script o en la copia instalada."""
+    here: str = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "monitor_ergen.py"),
+        os.path.join(
+            os.path.expanduser("~"),
+            ".config", "Fina", "plugins", "Doorbells", "Tuya", "M8", "monitor_ergen.py",
+        ),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def legacy_hangup(target: str) -> None:
+    """Colgado de respaldo con la coordenada histórica."""
+    print("👉 [fallback] Presionando botón de colgar por coordenada...")
+    subprocess.run(
+        ["adb", "-s", target, "shell", "input", "tap", str(BTN_HANGUP_X), str(BTN_HANGUP_Y)],
+        capture_output=True,
+        timeout=5,
+    )  # type: ignore
+    time.sleep(1.0)
+    subprocess.run(["adb", "-s", target, "shell", "am", "force-stop", "com.tuya.smart"], capture_output=True, timeout=5)  # type: ignore
+    subprocess.run(["adb", "-s", target, "shell", "input", "keyevent", "KEYCODE_HOME"], capture_output=True, timeout=5)  # type: ignore
+
+
 def main() -> None:
-    """Terminación de llamada y limpieza Tuya Smart"""
+    """Terminación de llamada por nodo de UI + limpieza de Tuya Smart."""
     waydroid_target: str = find_waydroid_ip()
     print(f"📞 Finalizando llamada en {waydroid_target}...")
-    
+
     # 1. Notificar al sistema
     emit_event({"type": "event", "name": "doorbell-hangup", "module": "doorbell"})
-    
-    try:
-        # 2. Toque en botón de colgar (Rojo)
-        subprocess.run(
-            ["adb", "-s", waydroid_target, "shell", "input", "tap", str(BTN_HANGUP_X), str(BTN_HANGUP_Y)],
-            capture_output=True,
-            timeout=5
-        ) # type: ignore
-        
-        print("⏳ Limpiando aplicación y estado...")
-        time.sleep(1.5)
 
-        # 3. Force stop de Tuya Smart para liberar recursos
-        subprocess.run(["adb", "-s", waydroid_target, "shell", "am", "force-stop", "com.tuya.smart"], capture_output=True, timeout=5) # type: ignore
-        # 4. Volver al Home de Android
-        subprocess.run(["adb", "-s", waydroid_target, "shell", "input", "keyevent", "KEYCODE_HOME"], capture_output=True, timeout=5) # type: ignore
-        
-        print("✅ Llamada finalizada y escritorio optimizado.")
-        
-    except Exception as e:
-        print(f"❌ Error en rutina hangup: {e}")
-        sys.exit(1)
+    try:
+        subprocess.run(["adb", "connect", waydroid_target], capture_output=True, timeout=5)  # type: ignore
+    except Exception:
+        pass
+
+    monitor: Optional[str] = find_monitor()
+    if monitor:
+        try:
+            print("🧭 Colgando por nodo 'Colgar' (UI Automator)...")
+            subprocess.run([sys.executable, monitor, "--hangup"], timeout=60)  # type: ignore
+            print("✅ Llamada finalizada por nodo.")
+            return
+        except Exception as e:
+            print(f"⚠️ No se pudo colgar por nodo: {e}. Usando respaldo.")
+
+    legacy_hangup(waydroid_target)
+    print("✅ Llamada finalizada y escritorio optimizado.")
+
 
 if __name__ == "__main__":
     try:
