@@ -1153,6 +1153,11 @@ def ring_answer_flow() -> None:
         logger.error("❌ No se pudo atender: el botón nunca se habilitó.")
         save_ui_diagnostics("answer_failed_final", LAST_UI_XML, "botón deshabilitado o sin pantalla")
         cleanup_tuya()
+        # Cerrar el panel de la UI también en este camino: sin el evento, el
+        # overlay de "Iniciando Enlace..." queda abierto para siempre
+        # (real 2026-12-13, 11:55: panel trabado tras recuperarse de un ANR).
+        api_notify("command", {"name": "doorbell-hangup", "payload": {}})
+        print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
         return
 
     if not wait_for_connection(timeout=25.0):
@@ -1699,6 +1704,9 @@ def monitor_loop() -> None:
                             ring_answer_flow()
                         except Exception as e:
                             logger.error(f"❌ Error en el flujo de timbre: {e}")
+                            # Sin este evento el panel de la UI queda abierto.
+                            api_notify("command", {"name": "doorbell-hangup", "payload": {}})
+                            print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
 
                         # Cooldown para no repetir
                         last_trigger = time.time()
