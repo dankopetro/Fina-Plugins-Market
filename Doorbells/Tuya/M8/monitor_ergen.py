@@ -1364,6 +1364,15 @@ def ring_answer_flow() -> None:
         route_virtual_mic()
         token: Optional[Dict[str, Any]] = start_press(ptt_node)
         if token:
+            # Asentar el micrófono de Tuya (~0,9 s) y DEVOLVER la fuente de
+            # captura antes de reproducir: el stream ya nació enlazado al
+            # sink virtual al presionar, y el bucle de escucha de Fina vuelve
+            # a su micrófono real. Sin esto pasaban dos cosas (real 13:26):
+            # el visitante perdía el arranque de la frase (canal recién
+            # abierto) y Fina se auto-escuchaba vía FinaVoice.monitor
+            # ("Intente de nuevo").
+            time.sleep(0.9)
+            restore_default_source()
             api_notify("state", {"status": "speaking", "process": mensaje})
             try:
                 played: bool = bool(wav_path) and play_to_virtual_sink(wav_path or "")

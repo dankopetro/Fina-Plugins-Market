@@ -236,7 +236,7 @@ def _install(monitor: Any, fake: FakeAndroid) -> Dict[str, Any]:
         ("adb", fake),
         ("speak_local", lambda text: captured["speak"].append(text)),
         ("route_virtual_mic", lambda: True),
-        ("restore_default_source", lambda: captured["notify"].append(("restore_source", {}))),
+        ("restore_default_source", lambda: (fake.events.append("restore_source"), captured["notify"].append(("restore_source", {})))[1]),
         (
             "synthesize_doorbell_voice",
             lambda text: (captured["synth"].append(text), "fake.wav")[1],
@@ -289,14 +289,16 @@ def test_ciclo_completo() -> None:
     order = [
         e
         for e in fake.events
-        if e in ("answered_shade", "connected", "hung_up", "play_virtual_sink") or e.startswith("ptt_")
+        if e in ("answered_shade", "connected", "hung_up", "play_virtual_sink", "restore_source") or e.startswith("ptt_")
     ]
     assert order == [
         "answered_shade",
         "connected",
         f"ptt_DOWN:{ptt[0]},{ptt[1]}",
+        "restore_source",
         "play_virtual_sink",
         f"ptt_UP:{ptt[0]},{ptt[1]}",
+        "restore_source",
         "hung_up",
     ], order
 
