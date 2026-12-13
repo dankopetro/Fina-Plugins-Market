@@ -8,6 +8,10 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.24 — Ritmo de llamada recortado: la pregunta llega a los ~14 s del tap
+
+- **Escucha tras el saludo 6→3 s**, asentamiento del micrófono 0,9→0,7 s, chequeo ANR post-colgar con timeout de dump de 2 s y `wait_for_call_end` acotado a 2,5 s. La frase completa (4,3 s) sigue siendo el piso; el resto del overhead quedó en ~2 s.
+
 ## 🆕 v3.5.23 — Micrófono asentado y fuente restituida antes de hablar (sin auto-escucha)
 
 - **Arranque de frase completo:** tras el DOWN se espera 0,9 s a que Tuya abra su micrófono antes de reproducir (con la latencia recortada, DOWN y play eran casi simultáneos y el visitante perdía el comienzo).

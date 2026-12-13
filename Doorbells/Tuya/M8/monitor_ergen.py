@@ -1176,7 +1176,7 @@ def _anr_recovery_after_tap(reason: str) -> None:
     después del tap, no sólo antes.
     """
     time.sleep(0.8)
-    post_xml: Optional[str] = ui_dump(timeout=4.0, attempts=1)
+    post_xml: Optional[str] = ui_dump(timeout=2.0, attempts=1)
     if post_xml and anr_dialog_present(post_xml):
         recover_from_anr(reason)
 
@@ -1256,10 +1256,10 @@ def hang_up_doorbell() -> bool:
     return False
 
 
-def wait_for_call_end(timeout: float = 4.0, interval: float = 0.8) -> bool:
+def wait_for_call_end(timeout: float = 2.5, interval: float = 0.8) -> bool:
     """Espera a que la pantalla de llamada desaparezca tras colgar.
 
-    Tope corto (4 s): si Tuya tarda en cerrar la actividad, no se quema el
+    Tope corto (2,5 s): si Tuya tarda en cerrar la actividad, no se quema el
     timeout entero demorando el aviso a la UI; la guarda de flanco de subida
     ya evita re-atender esta misma llamada. El chequeo ANR al vencer solo
     corre si el último dump trae el diálogo (sin volcado nuevo).
@@ -1364,14 +1364,14 @@ def ring_answer_flow() -> None:
         route_virtual_mic()
         token: Optional[Dict[str, Any]] = start_press(ptt_node)
         if token:
-            # Asentar el micrófono de Tuya (~0,9 s) y DEVOLVER la fuente de
+            # Asentar el micrófono de Tuya (~0,7 s) y DEVOLVER la fuente de
             # captura antes de reproducir: el stream ya nació enlazado al
             # sink virtual al presionar, y el bucle de escucha de Fina vuelve
             # a su micrófono real. Sin esto pasaban dos cosas (real 13:26):
             # el visitante perdía el arranque de la frase (canal recién
             # abierto) y Fina se auto-escuchaba vía FinaVoice.monitor
             # ("Intente de nuevo").
-            time.sleep(0.9)
+            time.sleep(0.7)
             restore_default_source()
             api_notify("state", {"status": "speaking", "process": mensaje})
             try:
@@ -1396,8 +1396,8 @@ def ring_answer_flow() -> None:
         else:
             _remove_wav(wav_path)
 
-    logger.info("⏳ Manteniendo la llamada 6s para escuchar al visitante...")
-    time.sleep(6)
+    logger.info("⏳ Manteniendo la llamada 3s para escuchar al visitante...")
+    time.sleep(3)
 
     logger.info("🔴 Finalizando llamada...")
     hang_up_doorbell()
