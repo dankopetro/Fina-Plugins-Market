@@ -43,6 +43,22 @@ def watchdog_routine() -> None:
             os._exit(0)
         time.sleep(30)
 
+def reap_device_screenrecord(target_adb: str) -> None:
+    """Corta `screenrecord` huérfanos del dispositivo antes de un nuevo flujo.
+
+    Ejecutar `exec-out screenrecord` en bucle dejaba capturadores vivos en
+    Android cuando el flujo se cortaba (cliente ADB muerto, captura viva).
+    Se envía SIGINT para que screenrecord cierre ordenadamente.
+    """
+    try:
+        subprocess.run(
+            ["adb", "-s", target_adb, "shell", "pkill", "-2", "screenrecord"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4,
+        )
+    except Exception:
+        pass
+
+
 def capture_worker() -> None:
     """Captura continua de pantalla Android vía ADB + FFMPEG"""
     global _current_frame
@@ -52,6 +68,10 @@ def capture_worker() -> None:
     while _capture_active:
         target_adb: str = get_waydroid_ip()
         started: float = time.time()
+
+        # Limpieza previa: si quedó un screenrecord de un flujo anterior, se
+        # corta en el dispositivo antes de abrir el nuevo (evita huérfanos).
+        reap_device_screenrecord(target_adb)
         
         # ADB screenrecord a pipe
         cmd_adb: List[str] = [
@@ -219,6 +239,9 @@ def main() -> None:
     except Exception as e:
         print(f"💥 Error fatal en Streamer: {e}", flush=True)
         sys.exit(1)
+    finally:
+        # Al salir, liberar la captura del dispositivo (no dejar screenrecord).
+        reap_device_screenrecord(get_waydroid_ip())
 
 if __name__ == "__main__":
     main()

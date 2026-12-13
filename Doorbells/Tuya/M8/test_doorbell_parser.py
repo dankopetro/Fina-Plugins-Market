@@ -92,6 +92,40 @@ UI_XML: str = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 """
 
 
+def _focus_tests(mod: Any) -> bool:
+    """`focused_activity()` debe devolver pkg/Actividad, no `Window{hex`."""
+    import subprocess
+
+    real_adb = mod.adb
+    samples = [
+        "  mCurrentFocus=Window{2cd1d71 u0 com.tuya.smart/com.thingclips.smart.camera.activity.NewDoorBellDirectCameraActivity}",
+        "  mCurrentFocus=Window{fc3f5a9 u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}",
+    ]
+    try:
+        for raw, expected in zip(
+            samples,
+            (
+                "com.tuya.smart/com.thingclips.smart.camera.activity.NewDoorBellDirectCameraActivity",
+                "com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher",
+            ),
+        ):
+            mod.adb = lambda args, timeout=4.0, _raw=raw: subprocess.CompletedProcess(
+                args, 0, _raw + "\nFailed to write while dumping service window: Broken pipe", ""
+            )
+            got = mod.focused_activity()
+            if got != expected:
+                print(f"FALLO: focused_activity() devolvió {got!r}, se esperaba {expected!r}")
+                return False
+            if "NewDoorBell" in expected and not mod.call_screen_visible():
+                print("FALLO: call_screen_visible() no detectó la actividad de llamada.")
+                return False
+    finally:
+        mod.adb = real_adb
+
+    print("OK: focused_activity() parsea Window{id u0 pkg/Actividad}.")
+    return True
+
+
 def _ui_tests(mod: Any) -> bool:
     """Pruebas offline de los selectores de nodo (UI Automator)."""
     answer = mod.find_node(UI_XML, mod.ANSWER_SELECTORS)
@@ -262,6 +296,10 @@ def main() -> int:
 
     # --- 9. Selectores de nodo de la UI ---
     if not _ui_tests(mod):
+        return 1
+
+    # --- 10. Detección de la actividad con foco ---
+    if not _focus_tests(mod):
         return 1
 
     print("OK: todas las pruebas del parser pasaron.")

@@ -52,16 +52,17 @@ ANSWER_SELECTORS: Tuple[List[str], List[str], List[str]] = (
 )
 PTT_SELECTORS: Tuple[List[str], List[str], List[str]] = (
     [
+        # LLAMADA CONECTADA (Tuya actual, capturado en vivo 2026-12-13):
+        #   fl_single_talk [84,727][435,772] con texto "Mantener para hablar".
+        # No existe camera_full_talk_btn en esta versión.
+        "com.tuya.smart:id/fl_single_talk",
         "com.tuya.smart:id/ll_single_talk_button",
         "com.tuya.smart:id/iv_single_talk_icon",
+        "com.tuya.smart:id/tv_single_talk",
         "com.tuya.smart:id/camera_full_talk_btn",
         "com.tuya.smart:id/camera_full_talk_rl",
         "com.tuya.smart:id/camera_full_talking_btn",
         "com.tuya.smart:id/cl_press_to_talk_panel",
-        # UI de llamada actual (doorbells con fl_accept): el botón de la
-        # derecha es mantener-para-hablar; se pulsa por nodo, no por píxeles.
-        "com.tuya.smart:id/fl_accept",
-        "com.tuya.smart:id/speaker_accept",
     ],
     [
         "pulse para hablar", "mantener para hablar", "presionar para hablar",
@@ -455,6 +456,55 @@ def scan_ip_by_mac(mac: str) -> Optional[str]:
         pass
     return find_ip_by_mac(mac)
 
+
+# OUIs de dispositivos Tuya: permiten reencontrar el timbre si cambió de IP.
+TUYA_OUIS: Tuple[str, ...] = ("34:5B:BB", "18:69:D8", "10:D5:61")
+
+
+def scan_tuya_oui() -> Optional[str]:
+    """Busca un dispositivo Tuya en la LAN cuando TIMBRE_IP quedó obsoleto.
+
+    Sólo devuelve una IP si hay un candidato único (varios dispositivos Tuya
+    en la red harían la elección ambigua).
+    """
+    local_ip: Optional[str] = get_local_ip()
+    if not local_ip:
+        return None
+    subnet: str = ".".join(local_ip.split(".")[:3])
+
+    def ping_host(host: str) -> None:
+        try:
+            subprocess.run(
+                ["ping", "-c", "1", "-W", "1", host],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+        except Exception:
+            pass
+
+    try:
+        with ThreadPoolExecutor(max_workers=50) as executor:
+            list(executor.map(ping_host, [f"{subnet}.{i}" for i in range(1, 255)]))
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(["ip", "neigh"], capture_output=True, text=True, timeout=2)
+        found: List[str] = []
+        for line in res.stdout.splitlines():
+            upper: str = line.upper()
+            if any(oui in upper for oui in TUYA_OUIS):
+                parts: List[str] = line.split()
+                if parts:
+                    found.append(parts[0])
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            logger.info(f"🔎 Varios dispositivos Tuya en la LAN: {', '.join(found)}")
+    except Exception:
+        pass
+    return None
+
 def speak_local(text: str) -> None:
     """Feedback de voz local usando utils.py del proyecto o sistema"""
     logger.info(f"🗣️ Notificación: {text}")
@@ -506,16 +556,24 @@ def ensure_screen_awake() -> None:
 
 
 def ensure_tuya_running() -> None:
-    """Relanza Tuya si no está corriendo (stopped=true => sin push)."""
+    """Garantiza que Tuya esté vivo y EN PRIMER PLANO.
+
+    Medido en vivo (2026-12-13): con la app en background Android la marca
+    idle, bloquea la vibración, no publica la notificación de llamada y deja
+    el botón de atender deshabilitado. En primer plano la pantalla de llamada
+    se abre en ~90 ms y el botón se habilita en ~3 s.
+    """
     try:
+        act: str = focused_activity().lower()
+        if CALL_ACTIVITY_HINT.lower() in act:
+            return  # Hay una llamada al frente: no interferir.
         res = adb(["shell", "pidof", "com.tuya.smart"], timeout=4)
-        if res.returncode == 0 and (res.stdout or "").strip():
-            return
-        logger.info("📱 Tuya no está corriendo; relanzando para recibir push...")
-        get_waydroid_ip()
-        adb(["shell", "am", "start", "-n", "com.tuya.smart/com.smart.ThingSplashActivity"], timeout=6)
-        time.sleep(4)
-        adb(["shell", "input", "keyevent", "KEYCODE_HOME"], timeout=4)
+        alive: bool = res.returncode == 0 and bool((res.stdout or "").strip())
+        if alive and "tuya" in act:
+            return  # Ya está corriendo y visible.
+        logger.info("📱 Asegurando Tuya en primer plano (push + botón habilitado)...")
+        adb(["shell", "am", "start", "-n", "com.tuya.smart/com.smart.ThingSplashActivity"], timeout=8)
+        time.sleep(3.0 if alive else 5.0)
     except Exception:
         pass
 
@@ -584,6 +642,9 @@ def parse_nodes(xml: str) -> List[Dict[str, Any]]:
             "desc": elem.attrib.get("content-desc", "") or "",
             "class": elem.attrib.get("class", "") or "",
             "package": elem.attrib.get("package", "") or "",
+            "enabled": elem.attrib.get("enabled", "true") == "true",
+            "clickable": elem.attrib.get("clickable", "false") == "true",
+            "long_clickable": elem.attrib.get("long-clickable", "false") == "true",
             "bounds": bounds,
             "rect": (x1, y1, x2, y2),
         })
@@ -656,10 +717,23 @@ def screen_size() -> Tuple[int, int]:
 
 
 def focused_activity() -> str:
+    """Devuelve `paquete/Actividad` de la ventana con foco.
+
+    OJO: `dumpsys window` imprime `mCurrentFocus=Window{2cd1d71 u0 pkg/Act}`;
+    cortar por el primer espacio devolvía solo `Window{2cd1d71` y la detección
+    por actividad nunca funcionaba (bug real detectado 2026-12-13).
+    """
     try:
         res = adb(["shell", "dumpsys", "window", "windows"], timeout=4)
-        match = re.search(r"mCurrentFocus=(\S+)", res.stdout or "")
-        return match.group(1) if match else ""
+        out: str = res.stdout or ""
+        match = re.search(r"mCurrentFocus=Window\{([^}]*)\}", out)
+        if match:
+            parts: List[str] = [p for p in match.group(1).split() if "/" in p]
+            if parts:
+                return parts[-1]
+        # Respaldo: cualquier token con formato paquete/Actividad en la salida.
+        fallback = re.findall(r"\b([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)\b", out)
+        return fallback[-1] if fallback else ""
     except Exception:
         return ""
 
@@ -702,57 +776,109 @@ def wait_for_node(
     return None
 
 
+# Actividad que Tuya abre sola al tocar el timbre (capturada en vivo 2026-12-13).
+CALL_ACTIVITY_HINT: str = "NewDoorBellDirectCameraActivity"
+
+
+def call_screen_visible() -> bool:
+    """True si la pantalla de llamada del timbre tiene el foco."""
+    return CALL_ACTIVITY_HINT.lower() in focused_activity().lower()
+
+
+def wait_for_enabled_node(
+    selectors: Tuple[List[str], List[str], List[str]],
+    timeout: float = 20.0,
+    interval: float = 0.6,
+) -> Optional[Dict[str, Any]]:
+    """Espera a que el nodo exista Y esté habilitado (`enabled=true`).
+
+    Medido en vivo (2026-12-13): al abrirse la pantalla de llamada, Tuya deja
+    el botón verde con `enabled=false` y un spinner mientras negocia el canal
+    de video. Android descarta los toques sobre un nodo deshabilitado, así que
+    hay que esperar a que se habilite (~3 s) en vez de tocar a ciegas.
+    """
+    deadline: float = time.time() + timeout
+    last_seen: str = ""
+    while time.time() < deadline:
+        xml: Optional[str] = ui_dump(timeout=4.0)
+        if xml:
+            node: Optional[Dict[str, Any]] = find_node(xml, selectors)
+            if node:
+                if node.get("enabled", True):
+                    if last_seen:
+                        logger.info(f"[UI] {node['id'] or '—'} habilitado; listo para tocar.")
+                    return node
+                if node["id"] != last_seen:
+                    last_seen = node["id"]
+                    logger.info(f"[UI] {node['id'] or '—'} presente pero deshabilitado (spinner); esperando...")
+        time.sleep(interval)
+    if last_seen:
+        logger.warning(f"[UI] {last_seen} no se habilitó en {timeout:.0f}s.")
+    return None
+
+
+def wait_for_connection(timeout: float = 15.0, interval: float = 0.8) -> bool:
+    """Espera a que la llamada quede conectada (timer + barra de intercomunicador)."""
+    deadline: float = time.time() + timeout
+    while time.time() < deadline:
+        xml: Optional[str] = ui_dump(timeout=4.0)
+        if xml:
+            if any(k in xml for k in ("tv_call_timer", "fl_single_talk", "ll_single_talk_button")):
+                return True
+            if "Tiempo de llamada agotado" in xml or "tv_hangup_status" in xml:
+                logger.warning("[UI] La llamada se cortó antes de conectar.")
+                return False
+        if not call_screen_visible():
+            logger.warning("[UI] La pantalla de llamada ya no está visible.")
+            return False
+        time.sleep(interval)
+    return False
+
+
 def answer_doorbell() -> bool:
-    """Atiende la llamada tocando el nodo 'Atender' (con fallbacks)."""
+    """Atiende la llamada esperando a que el botón esté realmente habilitado."""
     ensure_screen_awake()
 
-    # 1) Intento directo sobre la ventana activa / heads-up.
-    xml: Optional[str] = ui_dump()
-    if xml:
-        node: Optional[Dict[str, Any]] = find_node(xml, ANSWER_SELECTORS)
-        if node:
-            logger.info("[UI] Nodo 'Atender' encontrado en la ventana activa.")
-            save_ui_diagnostics("answer_ok", xml, f"id={node['id']} bounds={node['bounds']}")
-            tap_node(node)
-            return True
+    # 1) Pantalla de llamada: el botón verde aparece deshabilitado y recién se
+    #    habilita cuando Tuya negocia el canal (~3 s medidos en vivo).
+    node: Optional[Dict[str, Any]] = wait_for_enabled_node(ANSWER_SELECTORS, timeout=20.0)
+    if node:
+        logger.info("[UI] Nodo 'Atender' habilitado en la pantalla de llamada.")
+        save_ui_diagnostics("answer_ok", ui_dump(), f"id={node['id']} bounds={node['bounds']}")
+        tap_node(node)
+        return True
 
-    # 2) Panel de notificaciones (más estable que las heads-up).
-    logger.info("[UI] 'Atender' no visible; abriendo panel de notificaciones...")
+    # 2) App en segundo plano: la llamada puede quedar sólo en la notificación.
+    logger.info("[UI] Sin pantalla de llamada; abriendo panel de notificaciones...")
     expand_notifications()
-    time.sleep(1.5)
-    xml = ui_dump()
-    if xml:
-        node = find_node(xml, ANSWER_SELECTORS)
-        if node:
-            logger.info("[UI] Nodo 'Atender' encontrado en el panel de notificaciones.")
-            save_ui_diagnostics("answer_ok_shade", xml, f"id={node['id']} bounds={node['bounds']}")
-            tap_node(node)
-            time.sleep(0.5)
-            collapse_notifications()
-            return True
+    time.sleep(1.2)
+    node = wait_for_enabled_node(ANSWER_SELECTORS, timeout=8.0)
+    if node:
+        logger.info("[UI] Nodo 'Atender' habilitado en la notificación.")
+        tap_node(node)
+        time.sleep(0.5)
+        collapse_notifications()
+        return True
 
-        # 2b) Fallback: tocar la esquina inferior derecha de la fila del timbre.
-        row: Optional[Dict[str, Any]] = find_node(xml, RING_ROW_SELECTORS)
-        if row:
-            x1, y1, x2, y2 = row["rect"]
-            tx: int = x2 - max(20, (x2 - x1) // 6)
-            ty: int = (y1 + y2) // 2
-            logger.warning(f"[UI] Fila de timbre encontrada; tap de respaldo en ({tx},{ty}).")
-            save_ui_diagnostics("answer_row_fallback", xml, f"tap=({tx},{ty})")
-            try:
-                adb(["shell", "input", "tap", str(tx), str(ty)], timeout=4)
-            except Exception:
-                pass
-            time.sleep(0.5)
-            collapse_notifications()
-            return True
+    # 2b) Fila de la notificación: tocar dentro de la fila (nunca los toggles).
+    xml: Optional[str] = ui_dump()
+    row: Optional[Dict[str, Any]] = find_node(xml, RING_ROW_SELECTORS) if xml else None
+    if row:
+        x1, y1, x2, y2 = row["rect"]
+        tx: int = x2 - max(20, (x2 - x1) // 6)
+        ty: int = (y1 + y2) // 2
+        logger.warning(f"[UI] Fila de timbre encontrada; tap de respaldo en ({tx},{ty}).")
+        save_ui_diagnostics("answer_row_fallback", xml, f"tap=({tx},{ty})")
+        try:
+            adb(["shell", "input", "tap", str(tx), str(ty)], timeout=4)
+        except Exception:
+            pass
+        time.sleep(0.5)
+        collapse_notifications()
+        return True
 
-    save_ui_diagnostics("answer_failed", xml, "No se encontró el nodo 'Atender'.")
+    save_ui_diagnostics("answer_failed", xml, "Sin pantalla de llamada ni notificación habilitada.")
     collapse_notifications()
-
-    # 3) Último recurso: proporción histórica (72%/19%) con aviso.
-    logger.warning("[UI] Sin nodo 'Atender'; usando coordenada de respaldo 72%/19%.")
-    tap_screen(0.72, 0.19)
     return False
 
 
@@ -843,93 +969,112 @@ def hang_up_doorbell() -> bool:
     save_ui_diagnostics("hangup_failed", xml, "No se encontró el nodo 'Colgar'.")
     collapse_notifications()
 
-    # 3) Respaldo proporcional (sin píxeles fijos): centro relativo de
-    #    tv_doorbell_close [76,705][148,777] sobre 450x820 -> (0.25, 0.90).
-    logger.warning("[UI] Sin nodo 'Colgar'; tap de respaldo proporcional (0.25, 0.90).")
-    tap_screen(0.25, 0.90)
+    # 3) Respaldo proporcional SEGURO: en llamada conectada tv_doorbell_close
+    #    está en [15,723][69,777] -> (0.09, 0.91). No se usa el centro de la
+    #    barra porque ahí está el PTT (un tap ahí hablaría al visitante).
+    logger.warning("[UI] Sin nodo 'Colgar'; tap de respaldo proporcional (0.09, 0.91).")
+    tap_screen(0.09, 0.91)
     return False
 
 
+def wait_for_call_end(timeout: float = 12.0, interval: float = 0.8) -> bool:
+    """Espera a que la pantalla de llamada desaparezca tras colgar.
+
+    Evita que el monitor vuelva a disparar el flujo sobre una llamada ya
+    cerrada (el cooldown de 60 s alcanzaba para re-atender una llamada muerta).
+    """
+    deadline: float = time.time() + timeout
+    while time.time() < deadline:
+        if not call_screen_visible():
+            return True
+        time.sleep(interval)
+    return not call_screen_visible()
+
+
 def cleanup_tuya() -> None:
-    """Sale de la llamada SIN force-stop.
+    """Cierra la llamada SIN force-stop y deja Tuya EN PRIMER PLANO.
 
     Un `am force-stop` deja el paquete en stopped=true: Android no entrega
-    push a apps detenidas y el próximo timbre nunca llega a Waydroid
-    (confirmado en vivo: timbre de las 14:51 sin notificación). Solo HOME/BACK.
+    push a apps detenidas y el próximo timbre nunca llega a Waydroid. Y enviar
+    HOME la manda a background: Android la marca idle, no publica notificación
+    y el botón de atender queda deshabilitado. Solo BACK para cerrar la
+    actividad de llamada y, si hace falta, traer la app al frente.
     """
     try:
         collapse_notifications()
-        adb(["shell", "input", "keyevent", "KEYCODE_HOME"], timeout=4)
-        time.sleep(0.5)
-        if "tuya" in focused_activity().lower():
+        act: str = focused_activity()
+        if CALL_ACTIVITY_HINT.lower() in act.lower():
             adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=4)
-            adb(["shell", "input", "keyevent", "KEYCODE_HOME"], timeout=4)
+            time.sleep(1.0)
+        ensure_tuya_running()
     except Exception:
         pass
 
 
 def ring_answer_flow() -> None:
-    """Flujo completo por nodos: atender → PTT + voz → colgar."""
+    """Flujo completo por nodos: atender → esperar conexión → PTT + voz → colgar."""
     answered: bool = answer_doorbell()
+    if not answered:
+        logger.error("❌ No se pudo atender: el botón nunca se habilitó.")
+        save_ui_diagnostics("answer_failed_final", ui_dump(), "botón deshabilitado o sin pantalla")
+        cleanup_tuya()
+        return
 
-    ptt_node: Optional[Dict[str, Any]] = wait_for_node(PTT_SELECTORS, timeout=12 if answered else 6)
-    token: Optional[Dict[str, Any]] = None
-    if ptt_node:
-        logger.info(f"[UI] PTT encontrado: id={ptt_node['id'] or '—'} bounds={ptt_node['bounds']}")
-        token = start_press(ptt_node)
-        time.sleep(1.5)  # margen para que Android abra el micrófono
-        route_virtual_mic()
-    if not token:
-        # La barra de llamada se oculta sola: revelarla y reintentar la búsqueda.
+    if not wait_for_connection(timeout=15.0):
+        logger.error("❌ La llamada no llegó a conectarse; colgando.")
+        hang_up_doorbell()
+        cleanup_tuya()
+        api_notify("command", {"name": "doorbell-hangup", "payload": {}})
+        print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
+        return
+
+    logger.info("📞 Llamada conectada. Buscando el intercomunicador (PTT)...")
+    ptt_node: Optional[Dict[str, Any]] = wait_for_node(PTT_SELECTORS, timeout=8.0)
+    if not ptt_node:
+        # La barra de llamada se oculta sola: revelarla y reintentar.
         tap_screen(0.5, 0.5)
-        time.sleep(1.0)
-        ptt_node = wait_for_node(PTT_SELECTORS, timeout=5)
-        if ptt_node:
-            logger.info(f"[UI] PTT encontrado tras revelar controles: id={ptt_node['id'] or '—'} bounds={ptt_node['bounds']}")
-            token = start_press(ptt_node)
+        time.sleep(0.8)
+        ptt_node = wait_for_node(PTT_SELECTORS, timeout=5.0)
+
+    if not ptt_node:
+        logger.warning("[UI] Sin nodo PTT: se omite la voz (no se toca a ciegas).")
+        save_ui_diagnostics("ptt_failed", ui_dump(), "No se encontró fl_single_talk.")
+    else:
+        logger.info(f"[UI] PTT encontrado: id={ptt_node['id'] or '—'} bounds={ptt_node['bounds']}")
+        token: Optional[Dict[str, Any]] = start_press(ptt_node)
+        if token:
             time.sleep(1.5)  # margen para que Android abra el micrófono
             route_virtual_mic()
-    if not token:
-        # Respaldo físico de esta versión de Tuya (sin nodo de micrófono):
-        # mantener presionada la zona fl_accept [225,711][450,771] -> (337,741).
-        save_ui_diagnostics("ptt_failed", ui_dump(), "No se encontró el nodo del PTT.")
-        fb_node: Dict[str, Any] = {
-            "id": "com.tuya.smart:id/fl_accept (respaldo)",
-            "text": "", "desc": "", "class": "", "package": "com.tuya.smart",
-            "bounds": "[225,711][450,771]", "rect": (225, 711, 450, 771),
-        }
-        logger.warning("[UI] Sin nodo PTT; press-hold de respaldo en fl_accept (337,741).")
-        token = start_press(fb_node)
-        time.sleep(1.5)  # margen para que Android abra el micrófono
-        route_virtual_mic()
 
-    h: int = int(time.strftime("%H"))
-    saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
-    mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
+            h: int = int(time.strftime("%H"))
+            saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
+            mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
 
-    logger.info(f"🗣️ Fina: '{mensaje}'")
-    api_notify("state", {"status": "speaking", "process": mensaje})
+            logger.info(f"🗣️ Fina: '{mensaje}'")
+            api_notify("state", {"status": "speaking", "process": mensaje})
 
-    os.environ["PULSE_SINK"] = VIRTUAL_SINK_NAME
-    try:
-        speak_local(mensaje)
-    except Exception:
-        pass
-    finally:
-        os.environ.pop("PULSE_SINK", None)
+            os.environ["PULSE_SINK"] = VIRTUAL_SINK_NAME
+            try:
+                speak_local(mensaje)
+            except Exception:
+                pass
+            finally:
+                os.environ.pop("PULSE_SINK", None)
 
-    time.sleep(1.0)
-    end_press(token)
+            time.sleep(0.8)
+            end_press(token)
 
-    logger.info("⏳ Esperando 20s para estabilizar y luego colgar...")
-    time.sleep(20)
+    logger.info("⏳ Manteniendo la llamada 10s para escuchar al visitante...")
+    time.sleep(10)
 
     logger.info("🔴 Finalizando llamada...")
     hang_up_doorbell()
 
-    logger.info("🧹 Limpiando Waydroid (Kill App + Home)...")
+    logger.info("🧹 Cerrando llamada y dejando Tuya en primer plano...")
     time.sleep(1)
     cleanup_tuya()
+    if not wait_for_call_end():
+        logger.warning("⚠️ La pantalla de llamada sigue visible tras colgar; se ignora hasta que cierre.")
 
     logger.info("📡 Notificando colgado a la interfaz...")
     api_notify("command", {"name": "doorbell-hangup", "payload": {}})
@@ -996,79 +1141,94 @@ def ensure_infrastructure() -> bool:
     try:
         # 1. Chequeo de proceso vivo
         check_weston = subprocess.run("pgrep -f '[w]eston.*config'", shell=True, capture_output=True)
-        
+
         # 2. Salud real de ADB (con reconexión limpia antes de declararlo muerto)
-        adb_alive = reconnect_adb()
+        adb_alive = adb_device_ready(WAYDROID_ADB_DEFAULT) or reconnect_adb()
 
-        if check_weston.returncode != 0 or not adb_alive:
-            if check_weston.returncode == 0 and not adb_alive:
-                logger.warning("👻 Weston vivo pero ADB muerto (fantasma). Reiniciando...")
-            else:
-                logger.info("🚀 [INFRA] No se detectó Weston activo. Iniciando sistema Android...")
-            
-            # Limpieza proactiva
-            subprocess.run("waydroid session stop", shell=True, capture_output=True, timeout=5)
-            subprocess.run("pkill -9 -f weston", shell=True, capture_output=True)
-            
-            script_path: Optional[str] = find_script("scripts/start_hidden_system.sh")
-            if not script_path:
-                logger.error("❌ No se encontró script de arranque.")
-                return False
-
-            env = os.environ.copy()
-            env["DISPLAY"] = ":0"
-            proj_root = find_project_root()
-            _log_dir = os.path.join(str(Path.home()), ".config", "Fina", "Logs")
-            try:
-                os.makedirs(_log_dir, exist_ok=True)
-                _script_log = open(os.path.join(_log_dir, f"start_hidden_{time.strftime('%H-%M-%S')}.log"), "a", encoding="utf-8")
-            except Exception:
-                _script_log = subprocess.DEVNULL  # type: ignore
-            subprocess.Popen(
-                ["bash", script_path],
-                env=env,
-                stdout=_script_log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                cwd=proj_root
-            )
-            logger.info("🏗️ Script de arranque lanzado (log en ~/.config/Fina/Logs/start_hidden_*.log).")
-            
-            if not wait_for_adb(WAYDROID_ADB_DEFAULT, timeout=240):
-                logger.error("❌ Error: Waydroid no respondió tras 240s.")
-                return False
-
-            get_waydroid_ip()  # Ya arrancado: refrescamos la IP real
-            time.sleep(3)
-            # Desbloqueo y pre-calentamiento (sin coordenadas: headless).
-            ensure_screen_awake()
-            subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "am", "start", "-n", "com.tuya.smart/com.smart.ThingSplashActivity"], capture_output=True) # type: ignore
-            time.sleep(5)
-            subprocess.run(["adb", "-s", WAYDROID_ADB_DEFAULT, "shell", "input", "keyevent", "3"], capture_output=True) # type: ignore
-
-            # Lanzar Streamer (solo si el puerto 8555 está libre)
-            streamer_p: Optional[str] = find_script("streamer.py")
-            if streamer_p:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
-                    _s.settimeout(0.2)
-                    _port_busy: bool = _s.connect_ex(('127.0.0.1', 8555)) == 0
-                if not _port_busy:
-                    try:
-                        _slog = open(os.path.join(_log_dir, "streamer.log"), "a", encoding="utf-8")
-                    except Exception:
-                        _slog = subprocess.DEVNULL  # type: ignore
-                    subprocess.Popen(
-                        [sys.executable, streamer_p],
-                        stdout=_slog,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-        else:
-            # Si ya está vivo, solo aseguramos pantalla despierta y encendida.
-            logger.info("✅ Infraestructura detectada activa. Asegurando pantalla despierta...")
+        # REGLA DE ORO (bug real 2026-12-13): si Weston y ADB están sanos, NO
+        # se reinicia nada. El reinicio de abajo mataba la sesión en pleno uso.
+        if check_weston.returncode == 0 and adb_alive:
+            logger.info("✅ Infraestructura activa (Weston + ADB). Sin reinicios.")
             ensure_screen_awake()
             ensure_tuya_running()
+            return True
+
+        if check_weston.returncode == 0 and not adb_alive:
+            # Reinicio SUAVE: sólo el contenedor, sin tocar Weston.
+            logger.warning("♻️ ADB caído con Weston sano: reinicio suave de Waydroid...")
+            subprocess.run(["waydroid", "session", "stop"], capture_output=True, timeout=20)
+            time.sleep(2)
+            _env = os.environ.copy()
+            _env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+            try:
+                _ulog = open("/tmp/fina_waydroid_ui.log", "a", encoding="utf-8")
+            except Exception:
+                _ulog = subprocess.DEVNULL  # type: ignore
+            subprocess.Popen(
+                ["waydroid", "show-full-ui"], env=_env, stdout=_ulog,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            if wait_for_adb(WAYDROID_ADB_DEFAULT, timeout=180):
+                ensure_screen_awake()
+                ensure_tuya_running()
+                return True
+            logger.error("❌ Waydroid no volvió tras el reinicio suave.")
+
+        logger.info("🚀 [INFRA] Sin Weston activo. Iniciando sistema Android...")
+        # Limpieza sólo del contenedor y de weston que hayan quedado colgados.
+        subprocess.run("waydroid session stop", shell=True, capture_output=True, timeout=5)
+        subprocess.run("pkill -9 -f '[w]eston --'", shell=True, capture_output=True)
             
+        script_path: Optional[str] = find_script("scripts/start_hidden_system.sh")
+        if not script_path:
+            logger.error("❌ No se encontró script de arranque.")
+            return False
+
+        env = os.environ.copy()
+        env["DISPLAY"] = ":0"
+        proj_root = find_project_root()
+        _log_dir = os.path.join(str(Path.home()), ".config", "Fina", "Logs")
+        try:
+            os.makedirs(_log_dir, exist_ok=True)
+            _script_log = open(os.path.join(_log_dir, f"start_hidden_{time.strftime('%H-%M-%S')}.log"), "a", encoding="utf-8")
+        except Exception:
+            _script_log = subprocess.DEVNULL  # type: ignore
+        subprocess.Popen(
+            ["bash", script_path],
+            env=env,
+            stdout=_script_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            cwd=proj_root
+        )
+        logger.info("🏗️ Script de arranque lanzado (log en ~/.config/Fina/Logs/start_hidden_*.log).")
+
+        if not wait_for_adb(WAYDROID_ADB_DEFAULT, timeout=240):
+            logger.error("❌ Error: Waydroid no respondió tras 240s.")
+            return False
+
+        get_waydroid_ip()  # Ya arrancado: refrescamos la IP real
+        time.sleep(3)
+        ensure_screen_awake()
+        ensure_tuya_running()
+
+        # Lanzar Streamer (solo si el puerto 8555 está libre)
+        streamer_p: Optional[str] = find_script("streamer.py")
+        if streamer_p:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+                _s.settimeout(0.2)
+                _port_busy: bool = _s.connect_ex(('127.0.0.1', 8555)) == 0
+            if not _port_busy:
+                try:
+                    _slog = open(os.path.join(_log_dir, "streamer.log"), "a", encoding="utf-8")
+                except Exception:
+                    _slog = subprocess.DEVNULL  # type: ignore
+                subprocess.Popen(
+                    [sys.executable, streamer_p],
+                    stdout=_slog,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
         return True
     except Exception as e:
         logger.error(f"⚠️ Error infraestructura: {e}")
@@ -1226,6 +1386,35 @@ def check_tuya_ring_notification(
         save_seen_notifications(seen)
     return ring, seen, True, matched_text
 
+def streamer_process_alive() -> bool:
+    """True si un intérprete Python está ejecutando `streamer.py`.
+
+    `pgrep -f '[s]treamer.py'` también coincide con cualquier shell o `cp` que
+    mencione el archivo (pasó en vivo: se creía vivo y no se relanzaba). Se
+    inspecciona /proc y se exige que argv[0] sea un intérprete Python.
+    """
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as fh:
+                    argv: List[str] = [
+                        part.decode("utf-8", "ignore") for part in fh.read().split(b"\0") if part
+                    ]
+            except Exception:
+                continue
+            if len(argv) < 2:
+                continue
+            if "python" not in os.path.basename(argv[0]).lower():
+                continue
+            if any(arg.endswith("streamer.py") for arg in argv[1:]):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def monitor_loop() -> None:
     """Bucle principal de monitoreo reactivo"""
     logger.info("🚀 [AUTO-START] Iniciando vigilancia del Timbre M8...")
@@ -1285,11 +1474,8 @@ def monitor_loop() -> None:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                     s.settimeout(0.2)
                     if s.connect_ex(('127.0.0.1', 8555)) != 0:
-                        # El patrón con corchetes evita que pgrep se matchee a
-                        # sí mismo (el shell -c contiene 'streamer.py').
-                        running = subprocess.run("pgrep -f '[s]treamer.py'", shell=True, capture_output=True)
                         str_path = find_script("streamer.py")
-                        if str_path and running.returncode != 0:
+                        if str_path and not streamer_process_alive():
                             logger.info("🎥 Streamer no detectado. Relanzando...")
                             try:
                                 _slog2 = open(os.path.join(str(Path.home()), ".config", "Fina", "Logs", "streamer.log"), "a", encoding="utf-8")
@@ -1303,6 +1489,7 @@ def monitor_loop() -> None:
 
             current_online: bool = is_device_online(doorbell_ip) if doorbell_ip else False
             notif_ring: bool = False
+            call_ring: bool = False
             notif_text: str = ""
 
             if loop_count % 2 == 0:
@@ -1311,6 +1498,16 @@ def monitor_loop() -> None:
                     _, seen_notifs, notif_baseline_ready, _ = check_tuya_ring_notification(seen_notifs, notif_baseline_ready)
                 elif (time.time() - started) >= STARTUP_GRACE:
                     notif_ring, seen_notifs, notif_baseline_ready, notif_text = check_tuya_ring_notification(seen_notifs, notif_baseline_ready)
+
+            # Detección por pantalla de llamada: con Tuya en primer plano Android
+            # entrega el full-screen intent y Tuya abre la actividad
+            # NewDoorBellDirectCameraActivity en ~90 ms (medido en vivo
+            # 2026-12-13), a veces SIN publicar notificación. Sin esta vía el
+            # timbre se perdía. Sólo cuenta fuera del periodo de gracia.
+            if (time.time() - started) >= STARTUP_GRACE:
+                call_ring = call_screen_visible()
+
+            ring_detected: bool = notif_ring or call_ring
 
             # Fase 2: resolver la IP actual a partir de la MAC estable (máx. cada 2 min).
             if doorbell_mac and not current_online and (time.time() - last_mac_resolve) > 120:
@@ -1332,15 +1529,17 @@ def monitor_loop() -> None:
             if not current_online and was_online and doorbell_ip:
                 logger.warning(f"📴 Timbre en {doorbell_ip} se ha desconectado.")
 
-            if not current_online and not notif_ring and failures % 10 == 0 and doorbell_ip:
+            if not current_online and not ring_detected and failures % 10 == 0 and doorbell_ip:
                 logger.info(f"⏳ Vigilancia activa... {doorbell_ip} sigue offline (Check #{failures}); notificaciones Tuya activas.")
 
-            if current_online or notif_ring:
+            if current_online or ring_detected:
                 failures = 0
                 now: float = time.time()
-                # Solo una notificación NUEVA de Tuya dispara el aviso. El ping es diagnóstico.
-                if notif_ring:
-                    logger.info("🔔 ¡TIMBRE ACTIVADO! (Notificación Tuya)")
+                # Una notificación NUEVA de Tuya o la pantalla de llamada abierta
+                # disparan el aviso. El ping es diagnóstico.
+                if ring_detected:
+                    origen: str = "Notificación Tuya" if notif_ring else "pantalla de llamada"
+                    logger.info(f"🔔 ¡TIMBRE ACTIVADO! ({origen})")
                     if notif_text:
                         logger.info(f"📩 Texto detectado: {notif_text[:140]}")
                     if (now - last_trigger) > 60:
@@ -1406,16 +1605,21 @@ if __name__ == "__main__":
 
     if mode == "--trigger":
         logger.info("⚡ [TRIGGER] Activación manual solicitada desde la UI.")
+        get_waydroid_ip()
+        try:
+            subprocess.run(["adb", "connect", WAYDROID_ADB_DEFAULT], capture_output=True, timeout=5)  # type: ignore
+        except Exception:
+            pass
 
-        # Solo lanzar infra si realmente no existe (Check flexible)
-        check_proc = subprocess.run("pgrep -f 'weston.*config'", shell=True, capture_output=True)
-        if check_proc.returncode != 0:
-            logger.info("⚠️ Infraestructura no detectada. Activando proactivamente...")
+        # Pedir el stream NUNCA debe reiniciar Android: mataría una llamada en
+        # curso. Sólo se intenta recuperar si ADB no responde en absoluto.
+        if not adb_device_ready(WAYDROID_ADB_DEFAULT) and not reconnect_adb():
+            logger.warning("⚠️ ADB no responde; recuperación no destructiva...")
             ensure_infrastructure()
 
-        # Stream con Weston headless: solo despertar la pantalla de Android.
         logger.info("🖥️ Despertando pantalla para el stream...")
         ensure_screen_awake()
+        ensure_tuya_running()
 
         # Notificar a la UI
         api_notify("state", {"process": "Stream en curso...".upper()})

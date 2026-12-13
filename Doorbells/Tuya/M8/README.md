@@ -8,6 +8,20 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.15 — Atender esperando `enabled=true`, detección por pantalla de llamada y PTT real
+
+Validado **en vivo** contra el timbre físico (2026-12-13, 11:04):
+
+- **El botón de atender aparece deshabilitado.** Al abrirse la llamada Tuya deja `speaker_accept` con `enabled=false` y un spinner mientras negocia el canal (~3 s). Android descarta los toques sobre nodos deshabilitados, así que `answer_doorbell()` ahora usa `wait_for_enabled_node()` y solo toca cuando el nodo está realmente habilitado (reintenta cada 0,6 s hasta 20 s).
+- **Detección por actividad, no solo por notificación.** Con Tuya en primer plano el full-screen intent abre `NewDoorBellDirectCameraActivity` en **~90 ms** y muchas veces **no publica notificación**. El bucle ahora también dispara si esa actividad tiene el foco (`call_screen_visible()`), fuera del periodo de gracia.
+- **PTT de la UI actual:** el nodo es `fl_single_talk` / `ll_single_talk_button` ("Mantener para hablar"); se presiona con `input motionevent DOWN` → voz de Fina → `UP`. Verificado: al mantener aparece "Soltar para enviar" y el overlay "Intercomunicador en…".
+- **Colgar sin riesgo de hablar:** `tv_doorbell_close` se mueve en llamada conectada a `[15,723][69,777]`; el respaldo proporcional pasa a `(0.09, 0.91)` para **no** caer sobre la barra del PTT.
+- **Sin re-atender llamadas muertas:** `wait_for_call_end()` confirma que la pantalla de llamada desapareció tras colgar.
+- **`ensure_tuya_running()` deja Tuya EN PRIMER PLANO:** en background Android la marca idle, bloquea la vibración, no publica notificación y deja el botón deshabilitado.
+- **`ensure_infrastructure()` no reinicia si Weston y ADB están sanos** (el reinicio mataba la sesión en pleno uso); si ADB cae con Weston vivo hace un reinicio suave solo del contenedor.
+- **IP/MAC del timbre:** `TIMBRE_IP` corregida y `TIMBRE_MAC` aprendida; `scan_tuya_oui()` permite reencontrarlo por OUI si cambia de IP.
+- **Recordatorio de diagnóstico:** `uiautomator dump` falla mientras se mantiene el PTT ("no idle"); el plugin no vuelca la UI durante el hold.
+
 ## 🆕 v3.5.14 — Sin force-stop de Tuya y prueba virtual del ciclo
 
 - **Causa raíz de timbres perdidos:** el cleanup hacía `am force-stop com.tuya.smart`; Android deja el paquete en `stopped=true` y **no entrega push**, así que el siguiente toque nunca llegaba a Waydroid (verificado en vivo: `stopped=true`, 0 procesos, 0 notificaciones). Ahora el cleanup solo usa HOME/BACK.
