@@ -81,6 +81,23 @@ HANGUP_SELECTORS: Tuple[List[str], List[str], List[str]] = (
     ["colgar", "cortar", "finalizar", "hang up", "hangup", "reject"],
     ["colgar", "hang up"],
 )
+# Diálogo de ANR de Android ("Tuya no responde"): al negociar el video con
+# red inestable la app se cuelga y bloquea todos los toques.
+ANR_CLOSE_SELECTORS: Tuple[List[str], List[str], List[str]] = (
+    ["android:id/aerr_close"],
+    ["cerrar app", "close app"],
+    ["cerrar app", "close app"],
+)
+ANR_WAIT_SELECTORS: Tuple[List[str], List[str], List[str]] = (
+    ["android:id/aerr_wait"],
+    ["esperar", "wait"],
+    ["esperar", "wait"],
+)
+ANR_TITLE_KEYWORDS: Tuple[str, ...] = (
+    "no responde", "no esta respondiendo", "isn't responding",
+    "is not responding", "not responding",
+)
+
 # Texto que identifica la fila de la notificación (fallback de toque).
 RING_ROW_SELECTORS: Tuple[List[str], List[str], List[str]] = (
     [],
@@ -91,6 +108,9 @@ RING_ROW_SELECTORS: Tuple[List[str], List[str], List[str]] = (
     ["dispositivo llamando", "timbre", "doorbell", "calling"],
 )
 UI_DUMP_TMP: str = "/sdcard/fina_ui.xml"
+# Último XML válido: evita un dump extra sólo para guardar diagnóstico (durante
+# el video cada dump pesa y puede colgar la app).
+LAST_UI_XML: str = ""
 # Campos usados para fechar una notificación cuando `postTime` viene en 0.
 NOTIF_TIME_FIELDS: Tuple[str, ...] = (
     "postTime", "when", "mCreationTime", "creationTime",
@@ -600,6 +620,7 @@ def ui_dump(timeout: float = 6.0) -> Optional[str]:
     Reintenta con `--compressed` (la animación de la notificación puede romper
     el primer intento). Devuelve None si no fue posible.
     """
+    global LAST_UI_XML
     for attempt in range(2):
         try:
             args: List[str] = ["shell", "uiautomator", "dump"]
@@ -612,11 +633,48 @@ def ui_dump(timeout: float = 6.0) -> Optional[str]:
             read = adb(["shell", "cat", UI_DUMP_TMP], timeout=timeout)
             xml: str = (read.stdout or "").strip()
             if xml.startswith("<") and "<hierarchy" in xml:
+                LAST_UI_XML = xml
                 return xml
         except Exception:
             pass
         time.sleep(0.4)
     return None
+
+
+def anr_dialog_present(xml: Optional[str] = None) -> bool:
+    """True si está visible el diálogo de ANR ("Tuya no responde")."""
+    text: str = _norm(xml if xml is not None else (ui_dump(timeout=4.0) or ""))
+    if not text:
+        return False
+    return any(_norm(key) in text for key in ANR_TITLE_KEYWORDS)
+
+
+def recover_from_anr(reason: str = "") -> bool:
+    """Recupera Tuya de un ANR: primero "Esperar"; si sigue, "Cerrar app".
+
+    En vivo (2026-12-13, 11:41) el diálogo de ANR dejó la llamada colgada y
+    bloqueó todos los toques: sin esto el monitor quedaba "esperando conexión"
+    hasta agotar el tiempo y el colgar caía sobre el diálogo.
+    """
+    xml: Optional[str] = ui_dump(timeout=4.0)
+    if not anr_dialog_present(xml):
+        return False
+    logger.warning(f"🧯 ANR detectado{(' (' + reason + ')') if reason else ''}: recuperando Tuya...")
+    wait_node: Optional[Dict[str, Any]] = find_node(xml or "", ANR_WAIT_SELECTORS)
+    if wait_node:
+        tap_node(wait_node)
+        time.sleep(2.5)
+        xml = ui_dump(timeout=4.0)
+        if not anr_dialog_present(xml):
+            logger.info("✅ Tuya respondió tras 'Esperar'.")
+            return True
+    close_node: Optional[Dict[str, Any]] = find_node(xml or "", ANR_CLOSE_SELECTORS)
+    if close_node:
+        logger.warning("⛔ Tuya sigue colgada: cerrando la app para dejarla sana.")
+        tap_node(close_node)
+        time.sleep(2.0)
+    ensure_tuya_running()
+    return True
 
 
 def parse_nodes(xml: str) -> List[Dict[str, Any]]:
@@ -691,7 +749,9 @@ def tap_node(node: Dict[str, Any]) -> None:
         f"bounds={node['bounds']} → ({x},{y})"
     )
     try:
-        adb(["shell", "input", "tap", str(x), str(y)], timeout=4)
+        # 6s: con la app ocupada decodificando video, ADB puede tardar en
+        # devolver el OK del `input tap` (timeout de 4s visto en vivo).
+        adb(["shell", "input", "tap", str(x), str(y)], timeout=6)
     except Exception as e:
         logger.warning(f"[UI] Falló el tap en ({x},{y}): {e}")
 
@@ -817,20 +877,36 @@ def wait_for_enabled_node(
     return None
 
 
-def wait_for_connection(timeout: float = 15.0, interval: float = 0.8) -> bool:
-    """Espera a que la llamada quede conectada (timer + barra de intercomunicador)."""
+def wait_for_connection(timeout: float = 20.0, interval: float = 1.2) -> bool:
+    """Espera a que la llamada quede conectada (timer + barra de intercomunicador).
+
+    Los volcados de UI Automator son CAROS y durante la negociación de video
+    pueden colgar la app (ANR real 2026-12-13): se sondea el foco (barato) y se
+    vuelca la jerarquía como máximo cada ~3 s y 6 veces.
+    """
     deadline: float = time.time() + timeout
+    last_dump: float = 0.0
+    dumps: int = 0
     while time.time() < deadline:
-        xml: Optional[str] = ui_dump(timeout=4.0)
-        if xml:
-            if any(k in xml for k in ("tv_call_timer", "fl_single_talk", "ll_single_talk_button")):
-                return True
-            if "Tiempo de llamada agotado" in xml or "tv_hangup_status" in xml:
-                logger.warning("[UI] La llamada se cortó antes de conectar.")
-                return False
         if not call_screen_visible():
+            if recover_from_anr("sin pantalla de llamada"):
+                return False
             logger.warning("[UI] La pantalla de llamada ya no está visible.")
             return False
+        now: float = time.time()
+        if (now - last_dump) >= 3.0 and dumps < 6:
+            last_dump = now
+            dumps += 1
+            xml: Optional[str] = ui_dump(timeout=4.0)
+            if xml:
+                if any(k in xml for k in ("tv_call_timer", "fl_single_talk", "ll_single_talk_button")):
+                    return True
+                if "Tiempo de llamada agotado" in xml or "tv_hangup_status" in xml:
+                    logger.warning("[UI] La llamada se cortó antes de conectar.")
+                    return False
+                if anr_dialog_present(xml):
+                    recover_from_anr("durante la conexión")
+                    return False
         time.sleep(interval)
     return False
 
@@ -839,14 +915,24 @@ def answer_doorbell() -> bool:
     """Atiende la llamada esperando a que el botón esté realmente habilitado."""
     ensure_screen_awake()
 
+    # 0) Si hay un ANR de una llamada anterior, la UI está bloqueada.
+    if recover_from_anr("antes de atender"):
+        logger.warning("[UI] Había un ANR; se descarta esta llamada.")
+        return False
+
     # 1) Pantalla de llamada: el botón verde aparece deshabilitado y recién se
     #    habilita cuando Tuya negocia el canal (~3 s medidos en vivo).
     node: Optional[Dict[str, Any]] = wait_for_enabled_node(ANSWER_SELECTORS, timeout=20.0)
     if node:
         logger.info("[UI] Nodo 'Atender' habilitado en la pantalla de llamada.")
-        save_ui_diagnostics("answer_ok", ui_dump(), f"id={node['id']} bounds={node['bounds']}")
+        # Se reutiliza el último dump: un volcado extra aquí puede colgar la app.
+        save_ui_diagnostics("answer_ok", LAST_UI_XML, f"id={node['id']} bounds={node['bounds']}")
         tap_node(node)
         return True
+
+    # 1b) Si tras esperar no hay botón, puede ser un ANR (app congelada).
+    if recover_from_anr("al esperar el botón de atender"):
+        return False
 
     # 2) App en segundo plano: la llamada puede quedar sólo en la notificación.
     logger.info("[UI] Sin pantalla de llamada; abriendo panel de notificaciones...")
@@ -929,6 +1015,11 @@ def end_press(token: Optional[Dict[str, Any]]) -> None:
 def hang_up_doorbell() -> bool:
     """Cuelga la llamada tocando el nodo 'Colgar' (con fallbacks)."""
     ensure_screen_awake()
+
+    # 0) ANR: el diálogo tapa la pantalla y ningún nodo de colgar es tocable.
+    if recover_from_anr("al colgar"):
+        logger.warning("[UI] La llamada quedó cerrada junto con la app colgada.")
+        return True
 
     xml: Optional[str] = None
     # 1) Pantalla de llamada: tv_doorbell_close vive ahí, pero los controles
@@ -1016,7 +1107,7 @@ def ring_answer_flow() -> None:
     answered: bool = answer_doorbell()
     if not answered:
         logger.error("❌ No se pudo atender: el botón nunca se habilitó.")
-        save_ui_diagnostics("answer_failed_final", ui_dump(), "botón deshabilitado o sin pantalla")
+        save_ui_diagnostics("answer_failed_final", LAST_UI_XML, "botón deshabilitado o sin pantalla")
         cleanup_tuya()
         return
 

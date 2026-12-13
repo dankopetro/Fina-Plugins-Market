@@ -8,6 +8,15 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.17 — Recuperación ante ANR de Tuya y dumps de UI más livianos
+
+Validado con toque real (2026-12-13, 11:41): el timbre se detectó por pantalla de llamada y se atendió por nodo al habilitarse, pero al negociar el video Tuya se colgó (diálogo ANR "Tuya no responde") y bloqueó todos los toques.
+
+- **Recuperación de ANR por nombre de nodo:** `recover_from_anr()` busca `android:id/aerr_wait` ("Esperar") y, si la app no responde, `android:id/aerr_close` ("Cerrar app"), relanza Tuya al frente y deja la llamada cerrada. Se invoca antes de atender, al esperar conexión y antes de colgar.
+- **Menos volcados de UI durante el video:** `wait_for_connection()` sondea primero el foco (barato) y vuelca la jerarquía como máximo cada ~3 s y 6 veces; el diagnóstico reutiliza el último XML válido (`LAST_UI_XML`) en vez de pedir un dump extra.
+- **Tap con más margen:** `input tap` pasa de 4 s a 6 s de timeout (con la app decodificando video, ADB tardaba en devolver el OK).
+- **Prueba virtual ampliada:** el simulador incluye el diálogo ANR y verifica que atender/colgar recuperan la app tocando "Esperar"/"Cerrar app" por nodo, sin tocar a ciegas.
+
 ## 🆕 v3.5.16 — Un solo monitor y panel de video en el toque real
 
 - **Instancia única con `flock`:** `plugin_manager` lanza el monitor al iniciar Fina y también puede haber uno lanzado a mano; dos monitores duplicaban la respuesta y se peleaban por los toques. El segundo ahora sale solo (`/tmp/fina_doorbell_monitor.lock`). `--hangup`, `--trigger` y `--ui-probe` no toman el lock.

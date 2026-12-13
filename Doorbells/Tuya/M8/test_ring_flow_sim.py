@@ -394,10 +394,53 @@ def test_sin_ptt_no_rompe() -> None:
     print("OK sin nodo PTT: diagnóstico ptt_failed y colgado por nodo")
 
 
+ANR_XML: str = (
+    '<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">'
+    '<node index="0" text="" resource-id="" class="android.widget.FrameLayout"'
+    ' package="android" content-desc="" bounds="[0,0][450,820]">'
+    '<node index="1" text="Tuya no responde" resource-id="android:id/alertTitle"'
+    ' class="android.widget.TextView" package="android" content-desc="" bounds="[56,326][393,358]" />'
+    '<node index="2" text="Cerrar app" resource-id="android:id/aerr_close"'
+    ' class="android.widget.Button" package="android" content-desc="" clickable="true"'
+    ' enabled="true" bounds="[29,375][420,429]" />'
+    '<node index="3" text="Esperar" resource-id="android:id/aerr_wait"'
+    ' class="android.widget.Button" package="android" content-desc="" clickable="true"'
+    ' enabled="true" bounds="[29,429][420,483]" />'
+    '</node></hierarchy>'
+)
+
+
+def test_anr_se_recupera() -> None:
+    """Con "Tuya no responde" no se puede tocar nada: hay que recuperar la app."""
+    monitor = _load_monitor()
+    shade, call, connected = _fixtures()
+    fake = FakeAndroid(shade, call, connected, phase="connected")
+    _install(monitor, fake)
+
+    original = monitor.ui_dump
+    monitor.ui_dump = lambda timeout=6.0: ANR_XML
+    try:
+        assert monitor.answer_doorbell() is False, "Con ANR no debe reportar atendido"
+        wait_c = _center(ANR_XML, "android:id/aerr_wait")
+        close_c = _center(ANR_XML, "android:id/aerr_close")
+        assert fake.taps[:2] == [wait_c, close_c], (
+            f"Debía intentar 'Esperar' y luego 'Cerrar app': {fake.taps[:2]}"
+        )
+
+        fake.taps.clear()
+        assert monitor.hang_up_doorbell() is True, "Colgar con ANR debe cerrar la app"
+        assert fake.taps and fake.taps[0] == wait_c, f"Colgar debía recuperar primero: {fake.taps}"
+    finally:
+        monitor.ui_dump = original
+
+    print("OK ANR: recupera con 'Esperar'/'Cerrar app' y no toca a ciegas")
+
+
 if __name__ == "__main__":
     test_ciclo_completo()
     test_espera_hasta_habilitado()
     test_controles_ocultos()
     test_colgar_sin_nodo()
     test_sin_ptt_no_rompe()
+    test_anr_se_recupera()
     print("OK: prueba virtual del ciclo del timbre completa.")
