@@ -1626,6 +1626,21 @@ if __name__ == "__main__":
 
         sys.exit(0)
 
+    # Instancia única del monitor. `plugin_manager` lo lanza al iniciar Fina y
+    # también puede haber uno lanzado a mano: dos monitores duplican la
+    # respuesta y se pelean por los toques de la UI. Los modos --hangup,
+    # --trigger y --ui-probe no toman el lock porque son ayudas puntuales.
+    _lock_fh = None
+    try:
+        import fcntl
+        _lock_fh = open("/tmp/fina_doorbell_monitor.lock", "w")
+        fcntl.flock(_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        logger.warning("⚠️ Ya hay un monitor del timbre activo. Saliendo para no duplicar.")
+        sys.exit(0)
+    except Exception:
+        _lock_fh = None  # Sin flock disponible: se sigue igual que antes.
+
     try:
         monitor_loop()
     except KeyboardInterrupt:

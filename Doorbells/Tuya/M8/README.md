@@ -8,6 +8,12 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.16 — Un solo monitor y panel de video en el toque real
+
+- **Instancia única con `flock`:** `plugin_manager` lanza el monitor al iniciar Fina y también puede haber uno lanzado a mano; dos monitores duplicaban la respuesta y se peleaban por los toques. El segundo ahora sale solo (`/tmp/fina_doorbell_monitor.lock`). `--hangup`, `--trigger` y `--ui-probe` no toman el lock.
+- **Streamer sin huérfanos:** corta `screenrecord` del dispositivo antes de cada flujo y al salir, y detecta su propio proceso leyendo `/proc` (el `pgrep -f` coincidía con shells que mencionaban el archivo).
+- **Panel de video:** la UI abre el panel y fija la URL del stream en ambos caminos de `doorbell-ring`; al colgar libera el stream.
+
 ## 🆕 v3.5.15 — Atender esperando `enabled=true`, detección por pantalla de llamada y PTT real
 
 Validado **en vivo** contra el timbre físico (2026-12-13, 11:04):
