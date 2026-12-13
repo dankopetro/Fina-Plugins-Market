@@ -192,18 +192,33 @@ async def control_aire() -> None:
             total_kwh_val = None
             
             # --- MEDICIÓN DE ENERGÍA (HACK SURREY) ---
-            # Intentamos obtener energía, pero si falla no reseteamos a cero
+            # La unidad rota frames de tipos distintos (0x50 realtime,
+            # 0x12, 0x44 totales, 0x43 estado) sin importar el subcomando
+            # pedido: se juntan TODOS los frames y se parsea por tipo
+            # (payload[3]). Watts: frame 0x43 byte 15 (x10) o frame 0x50
+            # u16be[6:8] (x10), con rango de plausibilidad. Si no hay lectura
+            # válida, watts queda None (la UI muestra "—", no un 0 falso).
             for sub_cmd in [0x12, 0x44, 0x43]:
                 try:
                     resps = await asyncio.wait_for(device._send_commands_get_responses([EnergyHackCommand(sub_cmd)]), timeout=2.0) # type: ignore
                     if resps:
                         for r in resps:
                             payload = getattr(r, 'payload', None)
-                            if payload and len(payload) > 7:
-                                if payload[3] == 0x44:
-                                    total_kwh_val = (10000 * decode_bcd(payload[4]) + 100 * decode_bcd(payload[5]) + 1 * decode_bcd(payload[6]) + 0.01 * decode_bcd(payload[7]))
-                                elif payload[3] == 0x43 and len(payload) > 16:
-                                    watts_val = float(payload[16] * 10)
+                            if not payload or len(payload) < 4:
+                                continue
+                            logger.debug(f"Energy frame sub=0x{sub_cmd:02x} tipo=0x{payload[3]:02x} len={len(payload)} hex={payload.hex()}")
+                            if payload[3] == 0x44 and total_kwh_val is None and len(payload) > 7:
+                                total_kwh_val = (10000 * decode_bcd(payload[4]) + 100 * decode_bcd(payload[5]) + 1 * decode_bcd(payload[6]) + 0.01 * decode_bcd(payload[7]))
+                            elif payload[3] == 0x43 and watts_val is None and len(payload) > 16:
+                                for _off in (15, 16):
+                                    _cand = payload[_off] * 10
+                                    if 30 <= _cand <= 3500:
+                                        watts_val = float(_cand)
+                                        break
+                            elif payload[3] == 0x50 and watts_val is None and len(payload) > 7:
+                                _cand = int.from_bytes(payload[6:8], "big") * 10
+                                if 30 <= _cand <= 3500:
+                                    watts_val = float(_cand)
                     await asyncio.sleep(0.1) # Reducimos pausa entre comandos
                 except: pass
 
@@ -228,7 +243,7 @@ async def control_aire() -> None:
                 "power": bool(device.power_state), "temp": float(device.target_temperature),
                 "mode": modo_actual.upper(), "indoor": float(device.indoor_temperature),
                 "outdoor": float(device.outdoor_temperature or 0), 
-                "watts": watts_val if watts_val is not None else 0.0,
+                "watts": watts_val,
                 "total_kwh": calc_tot if calc_tot > 0 else 0.0, 
                 "monthly_kwh": calc_month if calc_month > 0 else 0.0
             }
@@ -242,7 +257,7 @@ async def control_aire() -> None:
 
             msg = get_i18n("msg_status", "").format(
                 estado=estado_str, modo=modo_actual, temp=int(device.target_temperature),
-                watts=int(payload_json["watts"]), total=payload_json["total_kwh"], mes=payload_json["monthly_kwh"],
+                watts=int(payload_json["watts"] or 0), total=payload_json["total_kwh"], mes=payload_json["monthly_kwh"],
                 in_t=int(device.indoor_temperature), out_t=int(device.outdoor_temperature or 0)
             )
             
