@@ -8,6 +8,14 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.25 — Dumps de conexión de vuelta a 5 s (la app se trababa a 2,5 s) y recuperación robusta
+
+- **Causa de la traba (13:50):** atendió, nunca llegó a conectada en pantalla en 25 s y el tap de colgar dio timeout (hilo principal bloqueado). Las 3 llamadas exitosas previas usaron dumps cada 5 s; esta primera con 2,5 s se trabó durante la negociación.
+- Vuelve la cadencia de **5 s / máx. 5 dumps** para detectar la conexión.
+- **Detección de trabamiento:** dos volcados vacíos seguidos durante la negociación → se intenta recuperar del ANR y se aborta rápido en vez de quemar 25 s.
+- **Post-colgar:** si el chequeo tras el tap no obtiene dump (probable wedge), la recuperación ANR se intenta igual.
+- **Diagnóstico automático** (`connection_failed`: XML + contexto) cuando la conexión no llega.
+
 ## 🆕 v3.5.24 — Ritmo de llamada recortado: la pregunta llega a los ~14 s del tap
 
 - **Escucha tras el saludo 6→3 s**, asentamiento del micrófono 0,9→0,7 s, chequeo ANR post-colgar con timeout de dump de 2 s y `wait_for_call_end` acotado a 2,5 s. La frase completa (4,3 s) sigue siendo el piso; el resto del overhead quedó en ~2 s.

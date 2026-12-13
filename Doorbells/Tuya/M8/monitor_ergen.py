@@ -1031,13 +1031,17 @@ def wait_for_connection(timeout: float = 25.0, interval: float = 1.2) -> bool:
     """Espera a que la llamada quede conectada (timer + barra de intercomunicador).
 
     Los volcados de UI Automator son CAROS y durante la negociación de video
-    pueden colgar la app (ANR real 2026-12-13, dos veces, con dumps cada
-    0,8 s): se sondea el foco (barato) y se vuelca la jerarquía como máximo
-    cada ~2,5 s y 8 veces. A esa cadencia no hubo ANR en las últimas llamadas.
+    pueden colgar la app (ANR real 2026-12-13, dos veces): se sondea el foco
+    (barato) y se vuelca la jerarquía como máximo cada ~5 s y 5 veces.
+    Cadencia 5 s probada en vivo con 3 llamadas exitosas; a 2,5 s la app se
+    trabó tras atender (13:50: tap de colgar con timeout, sin dump válido).
+    Dos volcados vacíos seguidos = probable trabamiento: se intenta
+    recuperar del ANR en vez de quemar los 25 s.
     """
     deadline: float = time.time() + timeout
     last_dump: float = 0.0
     dumps: int = 0
+    empty_dumps: int = 0
     while time.time() < deadline:
         if not call_screen_visible():
             if recover_from_anr("sin pantalla de llamada"):
@@ -1045,7 +1049,19 @@ def wait_for_connection(timeout: float = 25.0, interval: float = 1.2) -> bool:
             logger.warning("[UI] La pantalla de llamada ya no está visible.")
             return False
         now: float = time.time()
-        if (now - last_dump) >= 2.5 and dumps < 8:
+        if (now - last_dump) >= 5.0 and dumps < 5:
+            last_dump = now
+            dumps += 1
+            xml: Optional[str] = ui_dump(timeout=4.0)
+            if not xml:
+                empty_dumps += 1
+                if empty_dumps >= 2:
+                    logger.warning("[UI] Dos volcados vacíos seguidos: posible app trabada durante la negociación.")
+                    if recover_from_anr("sin volcados durante la conexión"):
+                        return False
+                    empty_dumps = 0
+            else:
+                empty_dumps = 0
             last_dump = now
             dumps += 1
             xml: Optional[str] = ui_dump(timeout=4.0)
@@ -1177,7 +1193,9 @@ def _anr_recovery_after_tap(reason: str) -> None:
     """
     time.sleep(0.8)
     post_xml: Optional[str] = ui_dump(timeout=2.0, attempts=1)
-    if post_xml and anr_dialog_present(post_xml):
+    if post_xml is None or anr_dialog_present(post_xml):
+        # Dump vacío tras el tap = probable wedge (el ANR aparece ~5 s
+        # después del input bloqueado): intentar recuperar igual.
         recover_from_anr(reason)
 
 
@@ -1328,6 +1346,7 @@ def ring_answer_flow() -> None:
         synth_thread.join(timeout=20)
         _remove_wav(synth_box["wav"])
         logger.error("❌ La llamada no llegó a conectarse; colgando.")
+        save_ui_diagnostics("connection_failed", LAST_UI_XML, "Sin timer/PTT tras 25s de negociación.")
         hang_up_doorbell()
         cleanup_tuya()
         api_notify("command", {"name": "doorbell-hangup", "payload": {}})
