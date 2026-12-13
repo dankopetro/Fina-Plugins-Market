@@ -332,7 +332,9 @@ def test_espera_hasta_habilitado() -> None:
 
 
 def test_controles_ocultos() -> None:
-    """Con la barra oculta, el revelado es un toque al centro geométrico."""
+    """Con controles que se ocultan tras conectar, el PTT se presiona desde
+    el dump de conexión (visibles en ese instante) sin volcado extra; el
+    revelado por toque al centro queda como respaldo de wait_for_node."""
     monitor = _load_monitor()
     shade, call, connected = _fixtures()
     fake = FakeAndroid(shade, call, connected, phase="call", hidden_first=True, enable_after=1)
@@ -342,12 +344,11 @@ def test_controles_ocultos() -> None:
 
     ptt = _center(connected, "com.tuya.smart:id/fl_single_talk")
     hang = _center(connected, "com.tuya.smart:id/tv_doorbell_close")
-    accept = _center(call, "com.tuya.smart:id/speaker_accept")
-    assert fake.taps[-1] == hang, f"Con controles ocultos, colgar debía tocar {hang}: {fake.taps}"
+    assert fake.taps[-1] == hang, f"Colgar debía tocar {hang}: {fake.taps}"
     assert f"ptt_DOWN:{ptt[0]},{ptt[1]}" in fake.events, fake.events
-    reveals = [(x, y) for x, y in fake.taps if (x, y) not in (hang, ptt, accept, (fake.ptt_center))]
-    assert reveals and all((x, y) == (225, 410) for x, y in reveals), f"Revelado inesperado: {reveals}"
-    print(f"OK controles ocultos: revelado={reveals[0]} colgar={hang}")
+    # El dump de conexión todavía mostraba los controles: no hizo falta revelar.
+    assert "revealed" not in fake.events, f"No debía revelar si ya presionó visible: {fake.events}"
+    print(f"OK controles ocultos: PTT desde dump de conexión colgar={hang}")
 
 
 def test_colgar_sin_nodo() -> None:
@@ -358,7 +359,7 @@ def test_colgar_sin_nodo() -> None:
     _install(monitor, fake)
 
     original = monitor.ui_dump
-    monitor.ui_dump = lambda timeout=6.0: HIDDEN_XML
+    monitor.ui_dump = lambda timeout=6.0, attempts=2: HIDDEN_XML
     try:
         result = monitor.hang_up_doorbell()
     finally:
@@ -437,7 +438,7 @@ def test_anr_se_recupera() -> None:
     _install(monitor, fake)
 
     original = monitor.ui_dump
-    monitor.ui_dump = lambda timeout=6.0: ANR_XML
+    monitor.ui_dump = lambda timeout=6.0, attempts=2: ANR_XML
     try:
         assert monitor.answer_doorbell() is False, "Con ANR no debe reportar atendido"
         wait_c = _center(ANR_XML, "android:id/aerr_wait")

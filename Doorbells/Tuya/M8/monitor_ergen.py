@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import time
+import threading
 import shutil
 import subprocess
 import os
@@ -112,6 +113,7 @@ UI_DUMP_TMP: str = "/sdcard/fina_ui.xml"
 # Último XML válido: evita un dump extra sólo para guardar diagnóstico (durante
 # el video cada dump pesa y puede colgar la app).
 LAST_UI_XML: str = ""
+LAST_UI_XML_TS: float = 0.0  # momento del último dump válido (ahorro de latencia)
 # Campos usados para fechar una notificación cuando `postTime` viene en 0.
 NOTIF_TIME_FIELDS: Tuple[str, ...] = (
     "postTime", "when", "mCreationTime", "creationTime",
@@ -716,7 +718,7 @@ def ensure_tuya_running() -> None:
             return  # Ya está corriendo y visible.
         logger.info("📱 Asegurando Tuya en primer plano (push + botón habilitado)...")
         adb(["shell", "am", "start", "-n", "com.tuya.smart/com.smart.ThingSplashActivity"], timeout=8)
-        time.sleep(3.0 if alive else 5.0)
+        time.sleep(1.0 if alive else 2.0)
     except Exception:
         pass
 
@@ -737,14 +739,15 @@ def collapse_notifications() -> None:
         pass
 
 
-def ui_dump(timeout: float = 6.0) -> Optional[str]:
+def ui_dump(timeout: float = 6.0, attempts: int = 2) -> Optional[str]:
     """Volca la jerarquía de UI con UI Automator y devuelve el XML.
 
     Reintenta con `--compressed` (la animación de la notificación puede romper
-    el primer intento). Devuelve None si no fue posible.
+    el primer intento). Devuelve None si no fue posible. `attempts=1` para
+    los chequeos urgentes (post-colgar) donde reintentar cuesta segundos.
     """
-    global LAST_UI_XML
-    for attempt in range(2):
+    global LAST_UI_XML, LAST_UI_XML_TS
+    for attempt in range(attempts):
         try:
             args: List[str] = ["shell", "uiautomator", "dump"]
             if attempt == 1:
@@ -757,6 +760,7 @@ def ui_dump(timeout: float = 6.0) -> Optional[str]:
             xml: str = (read.stdout or "").strip()
             if xml.startswith("<") and "<hierarchy" in xml:
                 LAST_UI_XML = xml
+                LAST_UI_XML_TS = time.time()
                 return xml
         except Exception:
             pass
@@ -988,7 +992,8 @@ def call_screen_visible() -> bool:
 def wait_for_enabled_node(
     selectors: Tuple[List[str], List[str], List[str]],
     timeout: float = 20.0,
-    interval: float = 1.2,
+    interval: float = 0.8,
+    first_xml: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Espera a que el nodo exista Y esté habilitado (`enabled=true`).
 
@@ -996,13 +1001,16 @@ def wait_for_enabled_node(
     el botón verde con `enabled=false` y un spinner mientras negocia el canal
     de video. Android descarta los toques sobre un nodo deshabilitado, así que
     hay que esperar a que se habilite (~3 s) en vez de tocar a ciegas.
-    El intervalo es 1,2 s (antes 0,6 s): cada volcado de UI Automator carga la
-    negociación de video y en vivo la app terminó en ANR dos veces seguidas.
+    El intervalo es 0,8 s + lo que tarda el dump (antes 1,2 s): cada volcado
+    carga la negociación, pero a esta cadencia el dump ya domina el ciclo.
+    `first_xml` reusa un dump ya hecho (chequeo ANR) como primer poll.
     """
     deadline: float = time.time() + timeout
     last_seen: str = ""
+    pending_xml: Optional[str] = first_xml
     while time.time() < deadline:
-        xml: Optional[str] = ui_dump(timeout=4.0)
+        xml: Optional[str] = pending_xml if pending_xml is not None else ui_dump(timeout=4.0)
+        pending_xml = None
         if xml:
             node: Optional[Dict[str, Any]] = find_node(xml, selectors)
             if node:
@@ -1023,8 +1031,9 @@ def wait_for_connection(timeout: float = 25.0, interval: float = 1.2) -> bool:
     """Espera a que la llamada quede conectada (timer + barra de intercomunicador).
 
     Los volcados de UI Automator son CAROS y durante la negociación de video
-    pueden colgar la app (ANR real 2026-12-13, dos veces): se sondea el foco
-    (barato) y se vuelca la jerarquía como máximo cada ~5 s y 5 veces.
+    pueden colgar la app (ANR real 2026-12-13, dos veces, con dumps cada
+    0,8 s): se sondea el foco (barato) y se vuelca la jerarquía como máximo
+    cada ~2,5 s y 8 veces. A esa cadencia no hubo ANR en las últimas llamadas.
     """
     deadline: float = time.time() + timeout
     last_dump: float = 0.0
@@ -1036,7 +1045,7 @@ def wait_for_connection(timeout: float = 25.0, interval: float = 1.2) -> bool:
             logger.warning("[UI] La pantalla de llamada ya no está visible.")
             return False
         now: float = time.time()
-        if (now - last_dump) >= 5.0 and dumps < 5:
+        if (now - last_dump) >= 2.5 and dumps < 8:
             last_dump = now
             dumps += 1
             xml: Optional[str] = ui_dump(timeout=4.0)
@@ -1057,14 +1066,17 @@ def answer_doorbell() -> bool:
     """Atiende la llamada esperando a que el botón esté realmente habilitado."""
     ensure_screen_awake()
 
-    # 0) Si hay un ANR de una llamada anterior, la UI está bloqueada.
-    if recover_from_anr("antes de atender"):
+    # 0) Un solo dump inicial: sirve de chequeo ANR y de primer poll de
+    #    enabled (antes eran dos volcados seguidos: ~2 s regalados).
+    first_xml: Optional[str] = ui_dump(timeout=4.0)
+    if first_xml and anr_dialog_present(first_xml):
+        recover_from_anr("antes de atender")
         logger.warning("[UI] Había un ANR; se descarta esta llamada.")
         return False
 
     # 1) Pantalla de llamada: el botón verde aparece deshabilitado y recién se
     #    habilita cuando Tuya negocia el canal (~3 s medidos en vivo).
-    node: Optional[Dict[str, Any]] = wait_for_enabled_node(ANSWER_SELECTORS, timeout=20.0)
+    node: Optional[Dict[str, Any]] = wait_for_enabled_node(ANSWER_SELECTORS, timeout=20.0, first_xml=first_xml)
     if node:
         logger.info("[UI] Nodo 'Atender' habilitado en la pantalla de llamada.")
         # Se reutiliza el último dump: un volcado extra aquí puede colgar la app.
@@ -1163,18 +1175,36 @@ def _anr_recovery_after_tap(reason: str) -> None:
     cooldown dejando el diálogo tapando todo. Por eso el chequeo va
     después del tap, no sólo antes.
     """
-    time.sleep(1.5)
-    recover_from_anr(reason)
+    time.sleep(0.8)
+    post_xml: Optional[str] = ui_dump(timeout=4.0, attempts=1)
+    if post_xml and anr_dialog_present(post_xml):
+        recover_from_anr(reason)
 
 
 def hang_up_doorbell() -> bool:
     """Cuelga la llamada tocando el nodo 'Colgar' (con fallbacks)."""
     ensure_screen_awake()
 
-    # 0) ANR: el diálogo tapa la pantalla y ningún nodo de colgar es tocable.
-    if recover_from_anr("al colgar"):
+    # 0) ANR: si el último dump es reciente y sin diálogo ANR, se saltea el
+    #    volcado extra (el post-chequeo tras el tap cubre un ANR posterior).
+    fresh_last: bool = (
+        bool(LAST_UI_XML)
+        and (time.time() - LAST_UI_XML_TS) < 15
+        and not anr_dialog_present(LAST_UI_XML)
+    )
+    if not fresh_last and recover_from_anr("al colgar"):
         logger.warning("[UI] La llamada quedó cerrada junto con la app colgada.")
         return True
+
+    # 1) Nodo desde el último dump conocido (layout estable en llamada):
+    #    ahorra los ~7 s de volcados/revelado con los controles ya ocultos.
+    if LAST_UI_XML:
+        fast_node: Optional[Dict[str, Any]] = find_node(LAST_UI_XML, HANGUP_SELECTORS)
+        if fast_node:
+            logger.info(f"[UI] Nodo 'Colgar' del último dump (id={fast_node['id'] or '—'}).")
+            tap_node(fast_node)
+            _anr_recovery_after_tap("tras colgar")
+            return True
 
     xml: Optional[str] = None
     # 1) Pantalla de llamada: tv_doorbell_close vive ahí, pero los controles
@@ -1226,19 +1256,20 @@ def hang_up_doorbell() -> bool:
     return False
 
 
-def wait_for_call_end(timeout: float = 12.0, interval: float = 0.8) -> bool:
+def wait_for_call_end(timeout: float = 4.0, interval: float = 0.8) -> bool:
     """Espera a que la pantalla de llamada desaparezca tras colgar.
 
-    Evita que el monitor vuelva a disparar el flujo sobre una llamada ya
-    cerrada (el cooldown de 60 s alcanzaba para re-atender una llamada muerta).
+    Tope corto (4 s): si Tuya tarda en cerrar la actividad, no se quema el
+    timeout entero demorando el aviso a la UI; la guarda de flanco de subida
+    ya evita re-atender esta misma llamada. El chequeo ANR al vencer solo
+    corre si el último dump trae el diálogo (sin volcado nuevo).
     """
     deadline: float = time.time() + timeout
     while time.time() < deadline:
         if not call_screen_visible():
             return True
         time.sleep(interval)
-    if call_screen_visible():
-        # Puede ser un ANR con el diálogo tapando la llamada: recuperar y rechequear.
+    if call_screen_visible() and LAST_UI_XML and anr_dialog_present(LAST_UI_XML):
         recover_from_anr("la pantalla de llamada no cerró")
     return not call_screen_visible()
 
@@ -1257,7 +1288,7 @@ def cleanup_tuya() -> None:
         act: str = focused_activity()
         if CALL_ACTIVITY_HINT.lower() in act.lower():
             adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=4)
-            time.sleep(1.0)
+            time.sleep(0.5)
         ensure_tuya_running()
     except Exception:
         pass
@@ -1277,7 +1308,25 @@ def ring_answer_flow() -> None:
         print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
         return
 
+    # Sintetizar el saludo EN PARALELO con la negociación de la llamada
+    # (~3 s): cuando Tuya conecta, el WAV ya está listo y Fina habla al
+    # instante. Antes la síntesis iba en serie tras conectar (+1,4 s) y
+    # antes de eso utils.speak llegaba tarde/aplay (real 2026-12-13).
+    h: int = int(time.strftime("%H"))
+    saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
+    mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
+    logger.info(f"🗣️ Fina: '{mensaje}'")
+    synth_box: Dict[str, Optional[str]] = {"wav": None}
+
+    def _synth_doorbell_voice() -> None:
+        synth_box["wav"] = synthesize_doorbell_voice(mensaje)
+
+    synth_thread = threading.Thread(target=_synth_doorbell_voice, daemon=True)
+    synth_thread.start()
+
     if not wait_for_connection(timeout=25.0):
+        synth_thread.join(timeout=20)
+        _remove_wav(synth_box["wav"])
         logger.error("❌ La llamada no llegó a conectarse; colgando.")
         hang_up_doorbell()
         cleanup_tuya()
@@ -1285,20 +1334,21 @@ def ring_answer_flow() -> None:
         print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
         return
 
+    synth_thread.join()
+    wav_path: Optional[str] = synth_box["wav"]
     logger.info("📞 Llamada conectada. Buscando el intercomunicador (PTT)...")
 
-    h: int = int(time.strftime("%H"))
-    saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
-    mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
-    logger.info(f"🗣️ Fina: '{mensaje}'")
-
-    # Sintetizar ANTES de presionar (real 2026-12-13, 12:11): con utils.speak
-    # el PTT se soltaba ~1,4 s después de pedir la voz y ésta recién arrancaba
-    # 4,5 s más tarde (import de utils), ya con el canal cerrado. Con el WAV
-    # listo, la reproducción es inmediata y bloqueante (paplay espera).
-    wav_path: Optional[str] = synthesize_doorbell_voice(mensaje)
-
-    ptt_node: Optional[Dict[str, Any]] = wait_for_node(PTT_SELECTORS, timeout=8.0)
+    # PTT desde el dump que detectó la conexión (sin volcado nuevo), solo si
+    # es muy reciente: los controles se ocultan solos a los pocos segundos y
+    # un DOWN sobre la zona oculta sería solo un toque de revelado. Si el
+    # dump ya es viejo, se busca con wait_for_node como antes.
+    ptt_node: Optional[Dict[str, Any]] = None
+    if LAST_UI_XML and (time.time() - LAST_UI_XML_TS) < 2.5:
+        ptt_node = find_node(LAST_UI_XML, PTT_SELECTORS)
+    if ptt_node:
+        logger.info(f"[UI] PTT del último dump: id={ptt_node['id'] or '—'} bounds={ptt_node['bounds']}")
+    if not ptt_node:
+        ptt_node = wait_for_node(PTT_SELECTORS, timeout=8.0)
     if not ptt_node:
         # La barra de llamada se oculta sola: revelarla y reintentar.
         tap_screen(0.5, 0.5)
@@ -1337,8 +1387,8 @@ def ring_answer_flow() -> None:
         else:
             _remove_wav(wav_path)
 
-    logger.info("⏳ Manteniendo la llamada 10s para escuchar al visitante...")
-    time.sleep(10)
+    logger.info("⏳ Manteniendo la llamada 6s para escuchar al visitante...")
+    time.sleep(6)
 
     logger.info("🔴 Finalizando llamada...")
     hang_up_doorbell()
@@ -1358,60 +1408,34 @@ def ring_answer_flow() -> None:
 _PREV_DEFAULT_SOURCE: Optional[str] = None
 
 
-def route_virtual_mic(retries: int = 6, delay: float = 0.5) -> bool:
-    """Enruta la captura de audio de Waydroid a FinaVoice.monitor, con reintentos.
+def route_virtual_mic() -> bool:
+    """Deja FinaVoice.monitor como fuente de captura por defecto (rápido).
 
-    La versión anterior hacía UN intento en silencio total: si el stream de
-    Waydroid todavía no existía, el mic quedaba en el físico y el visitante
-    no escuchaba a Fina. Ahora reintenta ~3 s logueando cada paso y, si no
-    aparece el stream, cambia la fuente por defecto (restaurada tras soltar
-    el PTT con `restore_default_source()`).
+    Medido en vivo (dos llamadas): el stream de captura de Waydroid nunca
+    aparece con ese nombre en source-outputs antes del PTT, y cazarlo quemaba
+    ~3 s por llamada. Cambiar la fuente por defecto ANTES del DOWN funciona
+    2/2: Tuya abre el micrófono al presionar y captura desde ahí. Se restaura
+    la anterior con `restore_default_source()` al soltar.
     """
     global _PREV_DEFAULT_SOURCE
-    for attempt in range(retries):
-        try:
-            virtual_source: str = subprocess.check_output(
-                "LC_ALL=C pactl list short sources | grep 'FinaVoice.monitor' | cut -f1",
-                shell=True,
-            ).decode().strip()
-            output: str = subprocess.check_output(
-                "LC_ALL=C pactl list source-outputs", shell=True
-            ).decode()
-            waydroid_id: Optional[str] = None
-            for block in re.split(r"(?:Source Output|Salida de fuente) #", output):
-                if "Waydroid" in block or "waydroid" in block:
-                    waydroid_id = block.split("\n")[0].strip()
-                    break
-            if waydroid_id and virtual_source:
-                subprocess.run(
-                    f"pactl move-source-output {waydroid_id} {virtual_source}",
-                    shell=True, capture_output=True,
-                )
-                logger.info(f"[UI] Mic de Waydroid enrutado a {VIRTUAL_SINK_NAME}.monitor (stream {waydroid_id}).")
-                return True
-        except Exception:
-            pass
-        time.sleep(delay)
-
-    # Fallback: que toda captura nueva (la que abre Tuya al presionar) nazca
-    # desde el monitor virtual. Se restaura en restore_default_source().
     try:
         prev: str = subprocess.run(
             ["pactl", "get-default-source"], capture_output=True, text=True, timeout=4
         ).stdout.strip()
-        if prev and VIRTUAL_SINK_NAME not in prev:
-            _PREV_DEFAULT_SOURCE = prev
-            subprocess.run(
-                ["pactl", "set-default-source", f"{VIRTUAL_SINK_NAME}.monitor"],
-                capture_output=True, timeout=4,
-            )
-            logger.warning(f"[UI] Sin stream de Waydroid visible; fuente por defecto -> {VIRTUAL_SINK_NAME}.monitor (antes: {prev}).")
+        if prev and VIRTUAL_SINK_NAME in prev:
+            logger.info("[UI] La fuente de captura ya es el sink virtual.")
             return True
-    except Exception:
-        pass
-
-    logger.warning("[UI] No se pudo enrutar el mic de Waydroid al sink virtual; el visitante puede no escuchar a Fina.")
-    return False
+        if prev:
+            _PREV_DEFAULT_SOURCE = prev
+        subprocess.run(
+            ["pactl", "set-default-source", f"{VIRTUAL_SINK_NAME}.monitor"],
+            capture_output=True, timeout=4,
+        )
+        logger.info(f"[UI] Fuente de captura -> {VIRTUAL_SINK_NAME}.monitor (antes: {prev or 'desconocida'}).")
+        return True
+    except Exception as e:
+        logger.warning(f"[UI] No se pudo cambiar la fuente por defecto: {e}")
+        return False
 
 
 def restore_default_source() -> None:
@@ -1763,6 +1787,7 @@ def monitor_loop() -> None:
     setup_virtual_audio()
 
     was_online: bool = is_device_online(doorbell_ip)
+    cached_online: bool = was_online
     last_trigger: float = 0.0
     prev_call_visible: bool = False
     failures: int = 0
@@ -1809,7 +1834,11 @@ def monitor_loop() -> None:
             if loop_count % 30 == 0:
                 ensure_tuya_running()
 
-            current_online: bool = is_device_online(doorbell_ip) if doorbell_ip else False
+            # Ping diagnóstico cada 3 loops: en cada vuelta estiraba el ciclo
+            # de detección (la radio del timbre tarda en responder).
+            if loop_count % 3 == 0:
+                cached_online = is_device_online(doorbell_ip) if doorbell_ip else False
+            current_online: bool = cached_online
             notif_ring: bool = False
             call_ring: bool = False
             notif_text: str = ""

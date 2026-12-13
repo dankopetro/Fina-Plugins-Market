@@ -8,6 +8,16 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.22 — Latencia total del ciclo bajo control: voz a los ~3 s, pregunta a los ~20 s
+
+Medido en vivo (2026-12-13, 13:05): detección→atender 5,0 s, tap→voz 10,2 s, tap→pregunta de cierre 76 s. Recortes aplicados (sin tocar la semántica por nodos):
+
+- **Síntesis en paralelo:** el saludo se sintetiza en un hilo apenas se toca "Atender", solapado con la negociación de Tuya (~3 s, el piso real); al conectar, el WAV ya está.
+- **Ruteo directo:** la fuente de captura pasa a `FinaVoice.monitor` primero (una llamada `pactl`); en dos llamadas reales el stream de Waydroid nunca apareció con ese nombre antes del PTT y quemaba ~3 s de reintentos.
+- **PTT y colgar desde el último dump:** si el volcado de conexión es reciente (<2,5 s para el PTT), se presiona desde ahí sin pedir otro dump; el colgar reutiliza el último nodo conocido con el chequeo ANR post-tap de un solo intento.
+- **Detección más rápida:** dumps de conexión cada 2,5 s (antes 5 s), el dump inicial de atender se reutiliza como chequeo ANR + primer poll de `enabled`, intervalo de poll 0,8 s y ping diagnóstico cada 3 loops.
+- **Cierre acotado:** escucha tras el saludo 10→6 s, limpieza de Tuya sin sleeps si ya está al frente, `wait_for_call_end` con tope de 4 s.
+
 ## 🆕 v3.5.21 — La voz de Fina llega al visitante: síntesis piper directa + paplay bloqueante al sink virtual
 
 Medido en vivo (2026-12-13, 12:11, ciclo completo OK pero sin voz en el timbre): el PTT se soltaba ~1,4 s después de pedir la voz y `utils.py` recién terminaba de importar 4,5 s más tarde; además `utils.speak` reproduce con `aplay`, que ignora el sink virtual.
