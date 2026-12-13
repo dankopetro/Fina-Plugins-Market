@@ -1,5 +1,5 @@
 name: "Clima"
-version: "1.2.0"
+version: "1.2.1"
 description: "Control del Aire Acondicionado Surrey (Midea)"
 main: "clima.py"
 enabled: true

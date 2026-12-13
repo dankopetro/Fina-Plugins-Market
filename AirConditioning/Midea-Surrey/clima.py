@@ -44,7 +44,7 @@ def process_energy_stats(raw_total: float) -> Tuple[float, float]:
     now = datetime.datetime.now()
     # Los valores base se inicializan en 0.0 para ser genéricos.
     # El sistema se calibrará automáticamente al primer uso guardando el estado actual.
-    stats = {"historic_base": 0.0, "monthly_base": 0.0, "last_month_tracked": now.month}
+    stats = {"historic_base": 0.0, "monthly_base": 0.0, "last_month_tracked": now.month, "last_raw_total": 0.0}
     
     if os.path.exists(energy_file):
         try:
@@ -57,6 +57,7 @@ def process_energy_stats(raw_total: float) -> Tuple[float, float]:
         stats["monthly_base"] = float(raw_total)
         stats["last_month_tracked"] = now.month
 
+    stats["last_raw_total"] = float(raw_total)
     try:
         with open(energy_file, "w") as f:
             json.dump(stats, f, indent=4)
@@ -180,7 +181,17 @@ async def control_aire() -> None:
                     except: pass
                     await asyncio.sleep(0.3)
             
-            if not connected:
+            # Refresh parcial: online pero sin datos básicos (la rotación de
+            # frames puede dejar indoor en None): reintentar antes de emitir
+            # un estado falso (apagado/0°) que pise al último bueno en la UI.
+            _valid_tries = 0
+            while connected and device.indoor_temperature is None and _valid_tries < 2:
+                _valid_tries += 1
+                try:
+                    await asyncio.wait_for(device.refresh(), timeout=2.5)
+                except: pass
+
+            if not connected or device.indoor_temperature is None:
                 print(get_i18n("err_offline", "Offline"))
                 return
 
@@ -198,7 +209,7 @@ async def control_aire() -> None:
             # (payload[3]). Watts: frame 0x43 byte 15 (x10) o frame 0x50
             # u16be[6:8] (x10), con rango de plausibilidad. Si no hay lectura
             # válida, watts queda None (la UI muestra "—", no un 0 falso).
-            for sub_cmd in [0x12, 0x44, 0x43]:
+            for sub_cmd in [0x12, 0x44, 0x43, 0x12, 0x44, 0x43]:  # de más: la rotación a veces no trae el frame de totales en 3
                 try:
                     resps = await asyncio.wait_for(device._send_commands_get_responses([EnergyHackCommand(sub_cmd)]), timeout=2.0) # type: ignore
                     if resps:
@@ -222,6 +233,20 @@ async def control_aire() -> None:
                     await asyncio.sleep(0.1) # Reducimos pausa entre comandos
                 except: pass
 
+            # Totales estables: si este poll no trajo el frame de totales,
+            # reusar el último crudo persistido en vez de mandar 0.0
+            # (eso borraba TOT/MES en la UI cada tanto).
+            if total_kwh_val is None:
+                try:
+                    _ef = os.path.join(get_config_dir(), "energy_ac.json")
+                    if os.path.exists(_ef):
+                        _st = json.load(open(_ef, encoding="utf-8"))
+                        _last_raw = float(_st.get("last_raw_total", 0) or 0)
+                        if _last_raw > 0.1:
+                            total_kwh_val = _last_raw
+                except Exception:
+                    pass
+
             # Solo procesamos si obtuvimos una lectura real (> 0)
             calc_tot, calc_month = 0.0, 0.0
             if total_kwh_val is not None and total_kwh_val > 0.1:
@@ -240,8 +265,8 @@ async def control_aire() -> None:
                 except: pass
 
             payload_json = {
-                "power": bool(device.power_state), "temp": float(device.target_temperature),
-                "mode": modo_actual.upper(), "indoor": float(device.indoor_temperature),
+                "power": bool(device.power_state), "temp": float(device.target_temperature or 0),
+                "mode": modo_actual.upper(), "indoor": float(device.indoor_temperature or 0),
                 "outdoor": float(device.outdoor_temperature or 0), 
                 "watts": watts_val,
                 "total_kwh": calc_tot if calc_tot > 0 else 0.0, 
@@ -256,9 +281,9 @@ async def control_aire() -> None:
                 pass
 
             msg = get_i18n("msg_status", "").format(
-                estado=estado_str, modo=modo_actual, temp=int(device.target_temperature),
+                estado=estado_str, modo=modo_actual, temp=int(device.target_temperature or 0),
                 watts=int(payload_json["watts"] or 0), total=payload_json["total_kwh"], mes=payload_json["monthly_kwh"],
-                in_t=int(device.indoor_temperature), out_t=int(device.outdoor_temperature or 0)
+                in_t=int(device.indoor_temperature or 0), out_t=int(device.outdoor_temperature or 0)
             )
             
             print(json.dumps(payload_json))

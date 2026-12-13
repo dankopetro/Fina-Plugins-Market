@@ -26,3 +26,7 @@ pip install msmart
 Para que el Asistente ubiqué el aire acondicionado, requiere saber su **IP fija** en tu red. Fina guarda esta configuración en su panel de "Ajustes", pero debajo del capó lo almacena en `user_settings.json`.
 
 Si notas fallos al tratar de usarlo, comprueba que la IP de tu equipo o equipos Surrey/Midea no hayan cambiado (es recomendable reservar IPs estáticas desde tu router para aparatos Smart Home).
+
+
+## Cambios v1.2.1
+- Totales (TOT/MES) estables: se consultan más frames de energía por poll y el último total crudo queda persistido (`last_raw_total` en `energy_ac.json`); si un poll no trae el frame de totales se reusa el último valor en vez de mandar 0.0 (que borraba los cálculos en la UI).
