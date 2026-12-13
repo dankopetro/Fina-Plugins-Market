@@ -228,6 +228,19 @@ class FakeAndroid:
         return ok()
 
 
+def _fake_screencap_state(fake: FakeAndroid) -> str:
+    """Doble de _screencap_state(): deriva el estado del XML actual del fake."""
+    import re as _re
+
+    xml = fake._current_xml()
+    if "tv_call_timer" in xml or "fl_single_talk" in xml:
+        return "connected"
+    m = _re.search(r'(?:speaker_accept|btn_notification_accept)"[^>]*enabled="([^"]+)"', xml)
+    if m:
+        return "incoming_enabled" if m.group(1) == "true" else "incoming_disabled"
+    return "unknown"
+
+
 def _install(monitor: Any, fake: FakeAndroid) -> Dict[str, Any]:
     """Reemplaza dependencias externas del monitor por dobles de prueba."""
     captured: Dict[str, Any] = {"speak": [], "diag": [], "notify": [], "synth": [], "play": []}
@@ -237,6 +250,7 @@ def _install(monitor: Any, fake: FakeAndroid) -> Dict[str, Any]:
         ("speak_local", lambda text: captured["speak"].append(text)),
         ("route_virtual_mic", lambda: True),
         ("restore_default_source", lambda: (fake.events.append("restore_source"), captured["notify"].append(("restore_source", {})))[1]),
+        ("_screencap_state", lambda: _fake_screencap_state(fake)),
         (
             "synthesize_doorbell_voice",
             lambda text: (captured["synth"].append(text), "fake.wav")[1],

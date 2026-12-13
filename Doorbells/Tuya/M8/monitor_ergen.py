@@ -988,6 +988,41 @@ def call_screen_visible() -> bool:
     return CALL_ACTIVITY_HINT.lower() in focused_activity().lower()
 
 
+def _screencap_state() -> str:
+    """Estado de la pantalla de llamada por captura (sin UI Automator).
+
+    Devuelve "incoming_enabled" (botón verde sólido), "connected" (barra
+    inferior clara sin botón verde), "incoming_disabled" o "unknown".
+    La captura vía SurfaceFlinger no recorre el hilo de UI de la app: es
+    solo una pista para esperar sin volcados; las decisiones se confirman
+    con un dump puntual (enabled/PTT por nodo, como siempre).
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        res = subprocess.run(
+            ["adb", "-s", WAYDROID_ADB_DEFAULT, "exec-out", "screencap", "-p"],
+            capture_output=True, timeout=6,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return "unknown"
+        img = cv2.imdecode(np.frombuffer(res.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None or img.shape[0] < 772 or img.shape[1] < 450:
+            return "unknown"
+        patch = img[731:752, 326:348].astype(int)  # centro del botón verde (337,741)
+        means = patch.mean(axis=(0, 1))  # BGR
+        green_strong: bool = means[1] > 90 and (means[1] - (means[0] + means[2]) / 2.0) > 35
+        if green_strong:
+            return "incoming_enabled"
+        bar = img[727:772, 84:435].astype(int)  # barra inferior completa
+        if bar.size and float(bar.mean()) > 110:
+            return "connected"
+        return "incoming_disabled"
+    except Exception:
+        return "unknown"
+
+
 def wait_for_enabled_node(
     selectors: Tuple[List[str], List[str], List[str]],
     timeout: float = 20.0,
@@ -1007,6 +1042,36 @@ def wait_for_enabled_node(
     deadline: float = time.time() + timeout
     last_seen: str = ""
     pending_xml: Optional[str] = first_xml
+
+    # Reuso rápido del dump inicial si ya viene habilitado.
+    if pending_xml:
+        _fast: Optional[Dict[str, Any]] = find_node(pending_xml, selectors)
+        if _fast and _fast.get("enabled", True):
+            return _fast
+
+    # Fase captura (solo pantalla entrante): esperar el verde sin volcados;
+    # al sugerirlo, UN dump confirma (el dump manda: si no está enabled, se sigue).
+    if first_xml and "speaker_accept" in first_xml:
+        pending_xml = None
+        cap_deadline: float = min(deadline, time.time() + 15)
+        last_cap: str = ""
+        while time.time() < cap_deadline:
+            st: str = _screencap_state()
+            if st != last_cap and st != "unknown":
+                logger.info(f"[UI] Captura sugiere: {st}; confirmando por dump si aplica...")
+                last_cap = st
+            if st == "incoming_enabled":
+                xml_c: Optional[str] = ui_dump(timeout=4.0)
+                node_c: Optional[Dict[str, Any]] = find_node(xml_c, selectors) if xml_c else None
+                if node_c and node_c.get("enabled", True):
+                    if last_seen:
+                        logger.info(f"[UI] {node_c['id'] or '—'} habilitado; listo para tocar.")
+                    return node_c
+                if node_c and node_c["id"] != last_seen:
+                    last_seen = node_c["id"]
+                    logger.info(f"[UI] {node_c['id'] or '—'} presente pero deshabilitado (spinner); esperando...")
+            time.sleep(0.5)
+
     while time.time() < deadline:
         xml: Optional[str] = pending_xml if pending_xml is not None else ui_dump(timeout=4.0)
         pending_xml = None
@@ -1029,50 +1094,65 @@ def wait_for_enabled_node(
 def wait_for_connection(timeout: float = 25.0, interval: float = 1.2) -> bool:
     """Espera a que la llamada quede conectada (timer + barra de intercomunicador).
 
-    Los volcados de UI Automator son CAROS y durante la negociación de video
-    pueden colgar la app (ANR real 2026-12-13, dos veces): se sondea el foco
-    (barato) y se vuelca la jerarquía como máximo cada ~5 s y 5 veces.
-    Cadencia 5 s probada en vivo con 3 llamadas exitosas; a 2,5 s la app se
-    trabó tras atender (13:50: tap de colgar con timeout, sin dump válido).
-    Dos volcados vacíos seguidos = probable trabamiento: se intenta
-    recuperar del ANR en vez de quemar los 25 s.
+    La espera se monitorea por captura de pantalla (liviana, sin recorrer la
+    UI de la app); UI Automator confirma UNA vez que la captura sugiere
+    "conectado", y como respaldo cada ~5 s (máx. 5 volcados). Las trabas de
+    Tuya durante la negociación correlacionan con la cantidad de volcados en
+    esa ventana (≤5 siempre conectó; ≥7 siempre se trabó, en todas las
+    versiones). Dos volcados vacíos seguidos = probable trabamiento: se
+    intenta recuperar del ANR en vez de quemar los 25 s.
     """
     deadline: float = time.time() + timeout
     last_dump: float = 0.0
     dumps: int = 0
     empty_dumps: int = 0
+    last_cap: str = ""
+
+    def _eval_xml(xml: Optional[str]) -> Optional[bool]:
+        """True=conectado, False=abortar, None=seguir esperando."""
+        nonlocal empty_dumps
+        if not xml:
+            empty_dumps += 1
+            if empty_dumps >= 2:
+                logger.warning("[UI] Dos volcados vacíos seguidos: posible app trabada durante la negociación.")
+                if recover_from_anr("sin volcados durante la conexión"):
+                    return False
+                empty_dumps = 0
+            return None
+        empty_dumps = 0
+        if any(k in xml for k in ("tv_call_timer", "fl_single_talk", "ll_single_talk_button")):
+            return True
+        if "Tiempo de llamada agotado" in xml or "tv_hangup_status" in xml:
+            logger.warning("[UI] La llamada se cortó antes de conectar.")
+            return False
+        if anr_dialog_present(xml):
+            recover_from_anr("durante la conexión")
+            return False
+        return None
+
     while time.time() < deadline:
         if not call_screen_visible():
             if recover_from_anr("sin pantalla de llamada"):
                 return False
             logger.warning("[UI] La pantalla de llamada ya no está visible.")
             return False
+        cap_state: str = _screencap_state()
+        if cap_state != last_cap and cap_state == "connected":
+            logger.info("[UI] Captura sugiere conectado; confirmando por dump...")
+        last_cap = cap_state
         now: float = time.time()
-        if (now - last_dump) >= 5.0 and dumps < 5:
+        if cap_state == "connected":
             last_dump = now
             dumps += 1
-            xml: Optional[str] = ui_dump(timeout=4.0)
-            if not xml:
-                empty_dumps += 1
-                if empty_dumps >= 2:
-                    logger.warning("[UI] Dos volcados vacíos seguidos: posible app trabada durante la negociación.")
-                    if recover_from_anr("sin volcados durante la conexión"):
-                        return False
-                    empty_dumps = 0
-            else:
-                empty_dumps = 0
+            verdict: Optional[bool] = _eval_xml(ui_dump(timeout=4.0))
+            if verdict is not None:
+                return verdict
+        elif (now - last_dump) >= 5.0 and dumps < 5:
             last_dump = now
             dumps += 1
-            xml: Optional[str] = ui_dump(timeout=4.0)
-            if xml:
-                if any(k in xml for k in ("tv_call_timer", "fl_single_talk", "ll_single_talk_button")):
-                    return True
-                if "Tiempo de llamada agotado" in xml or "tv_hangup_status" in xml:
-                    logger.warning("[UI] La llamada se cortó antes de conectar.")
-                    return False
-                if anr_dialog_present(xml):
-                    recover_from_anr("durante la conexión")
-                    return False
+            verdict = _eval_xml(ui_dump(timeout=4.0))
+            if verdict is not None:
+                return verdict
         time.sleep(interval)
     return False
 
@@ -1092,6 +1172,9 @@ def answer_doorbell() -> bool:
     # 1) Pantalla de llamada: el botón verde aparece deshabilitado y recién se
     #    habilita cuando Tuya negocia el canal (~3 s medidos en vivo).
     node: Optional[Dict[str, Any]] = wait_for_enabled_node(ANSWER_SELECTORS, timeout=20.0, first_xml=first_xml)
+    if node is None and LAST_UI_XML and any(k in LAST_UI_XML for k in ("tv_call_timer", "fl_single_talk")):
+        logger.info("[UI] La llamada ya estaba conectada; no se toca nada.")
+        return True
     if node:
         logger.info("[UI] Nodo 'Atender' habilitado en la pantalla de llamada.")
         # Se reutiliza el último dump: un volcado extra aquí puede colgar la app.
