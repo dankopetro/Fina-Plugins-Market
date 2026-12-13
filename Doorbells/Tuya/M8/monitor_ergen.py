@@ -661,24 +661,37 @@ def recover_from_anr(reason: str = "") -> bool:
     En vivo (2026-12-13, 11:41) el diálogo de ANR dejó la llamada colgada y
     bloqueó todos los toques: sin esto el monitor quedaba "esperando conexión"
     hasta agotar el tiempo y el colgar caía sobre el diálogo.
+
+    Cada toque se VERIFICA con un volcado nuevo: tras "Esperar" el diálogo
+    puede tardar en reaparecer (si la app sigue colgada) y un toque a
+    "Cerrar app" en plena transición cae sobre la ventana de abajo y no
+    cierra nada (real 11:55: el proceso sobrevivió a un primer intento).
     """
     xml: Optional[str] = ui_dump(timeout=4.0)
     if not anr_dialog_present(xml):
         return False
     logger.warning(f"🧯 ANR detectado{(' (' + reason + ')') if reason else ''}: recuperando Tuya...")
+
     wait_node: Optional[Dict[str, Any]] = find_node(xml or "", ANR_WAIT_SELECTORS)
     if wait_node:
         tap_node(wait_node)
-        time.sleep(2.5)
+        time.sleep(5.0)
         xml = ui_dump(timeout=4.0)
         if not anr_dialog_present(xml):
             logger.info("✅ Tuya respondió tras 'Esperar'.")
             return True
-    close_node: Optional[Dict[str, Any]] = find_node(xml or "", ANR_CLOSE_SELECTORS)
-    if close_node:
+
+    for attempt in range(3):
+        close_node: Optional[Dict[str, Any]] = find_node(xml or "", ANR_CLOSE_SELECTORS)
+        if not close_node:
+            break
         logger.warning("⛔ Tuya sigue colgada: cerrando la app para dejarla sana.")
         tap_node(close_node)
-        time.sleep(2.0)
+        time.sleep(2.5)
+        xml = ui_dump(timeout=4.0)
+        if not anr_dialog_present(xml):
+            break
+        logger.warning(f"[UI] El diálogo ANR sigue visible (intento {attempt + 1}/3).")
     ensure_tuya_running()
     return True
 
@@ -748,7 +761,8 @@ def find_node(
     return None
 
 
-def tap_node(node: Dict[str, Any]) -> None:
+def tap_node(node: Dict[str, Any]) -> bool:
+    """Toca el centro del nodo. True si ADB devolvió OK (sin timeout)."""
     x, y = node_center(node)
     logger.info(
         f"[UI] Tocado nodo id={node['id'] or '—'} texto={node['text']!r} "
@@ -758,17 +772,20 @@ def tap_node(node: Dict[str, Any]) -> None:
         # 6s: con la app ocupada decodificando video, ADB puede tardar en
         # devolver el OK del `input tap` (timeout de 4s visto en vivo).
         adb(["shell", "input", "tap", str(x), str(y)], timeout=6)
+        return True
     except Exception as e:
         logger.warning(f"[UI] Falló el tap en ({x},{y}): {e}")
+        return False
 
 
-def tap_screen(rx: float, ry: float) -> None:
+def tap_screen(rx: float, ry: float) -> bool:
     """Toca una posición relativa (0..1) de la pantalla."""
     width, height = screen_size()
     try:
-        adb(["shell", "input", "tap", str(int(width * rx)), str(int(height * ry))], timeout=4)
+        adb(["shell", "input", "tap", str(int(width * rx)), str(int(height * ry))], timeout=6)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def screen_size() -> Tuple[int, int]:
@@ -854,7 +871,7 @@ def call_screen_visible() -> bool:
 def wait_for_enabled_node(
     selectors: Tuple[List[str], List[str], List[str]],
     timeout: float = 20.0,
-    interval: float = 0.6,
+    interval: float = 1.2,
 ) -> Optional[Dict[str, Any]]:
     """Espera a que el nodo exista Y esté habilitado (`enabled=true`).
 
@@ -862,6 +879,8 @@ def wait_for_enabled_node(
     el botón verde con `enabled=false` y un spinner mientras negocia el canal
     de video. Android descarta los toques sobre un nodo deshabilitado, así que
     hay que esperar a que se habilite (~3 s) en vez de tocar a ciegas.
+    El intervalo es 1,2 s (antes 0,6 s): cada volcado de UI Automator carga la
+    negociación de video y en vivo la app terminó en ANR dos veces seguidas.
     """
     deadline: float = time.time() + timeout
     last_seen: str = ""
@@ -883,12 +902,12 @@ def wait_for_enabled_node(
     return None
 
 
-def wait_for_connection(timeout: float = 20.0, interval: float = 1.2) -> bool:
+def wait_for_connection(timeout: float = 25.0, interval: float = 1.2) -> bool:
     """Espera a que la llamada quede conectada (timer + barra de intercomunicador).
 
     Los volcados de UI Automator son CAROS y durante la negociación de video
-    pueden colgar la app (ANR real 2026-12-13): se sondea el foco (barato) y se
-    vuelca la jerarquía como máximo cada ~3 s y 6 veces.
+    pueden colgar la app (ANR real 2026-12-13, dos veces): se sondea el foco
+    (barato) y se vuelca la jerarquía como máximo cada ~5 s y 5 veces.
     """
     deadline: float = time.time() + timeout
     last_dump: float = 0.0
@@ -900,7 +919,7 @@ def wait_for_connection(timeout: float = 20.0, interval: float = 1.2) -> bool:
             logger.warning("[UI] La pantalla de llamada ya no está visible.")
             return False
         now: float = time.time()
-        if (now - last_dump) >= 3.0 and dumps < 6:
+        if (now - last_dump) >= 5.0 and dumps < 5:
             last_dump = now
             dumps += 1
             xml: Optional[str] = ui_dump(timeout=4.0)
@@ -1018,6 +1037,19 @@ def end_press(token: Optional[Dict[str, Any]]) -> None:
     logger.info("[UI] PTT soltado.")
 
 
+def _anr_recovery_after_tap(reason: str) -> None:
+    """Revisa si apareció el diálogo ANR DESPUÉS de un tap de colgar.
+
+    En vivo (2026-12-13, 11:54): el tap de colgar quedó bloqueado contra la
+    app ya colgada y Android mostró el ANR recién ~5 s después del tap,
+    cuando el monitor ya había declarado la llamada cerrada y entró en
+    cooldown dejando el diálogo tapando todo. Por eso el chequeo va
+    después del tap, no sólo antes.
+    """
+    time.sleep(1.5)
+    recover_from_anr(reason)
+
+
 def hang_up_doorbell() -> bool:
     """Cuelga la llamada tocando el nodo 'Colgar' (con fallbacks)."""
     ensure_screen_awake()
@@ -1037,6 +1069,7 @@ def hang_up_doorbell() -> bool:
             if node:
                 logger.info(f"[UI] Nodo 'Colgar' encontrado (id={node['id'] or '—'}).")
                 tap_node(node)
+                _anr_recovery_after_tap("tras colgar")
                 return True
         if attempt < 2:
             logger.info("[UI] Controles ocultos; tocando el centro para mostrarlos...")
@@ -1061,6 +1094,7 @@ def hang_up_doorbell() -> bool:
                 tap_node(node)
                 time.sleep(0.5)
                 collapse_notifications()
+                _anr_recovery_after_tap("tras colgar (notificación)")
                 return True
 
     save_ui_diagnostics("hangup_failed", xml, "No se encontró el nodo 'Colgar'.")
@@ -1071,6 +1105,7 @@ def hang_up_doorbell() -> bool:
     #    barra porque ahí está el PTT (un tap ahí hablaría al visitante).
     logger.warning("[UI] Sin nodo 'Colgar'; tap de respaldo proporcional (0.09, 0.91).")
     tap_screen(0.09, 0.91)
+    _anr_recovery_after_tap("tras colgar (respaldo)")
     return False
 
 
@@ -1085,6 +1120,9 @@ def wait_for_call_end(timeout: float = 12.0, interval: float = 0.8) -> bool:
         if not call_screen_visible():
             return True
         time.sleep(interval)
+    if call_screen_visible():
+        # Puede ser un ANR con el diálogo tapando la llamada: recuperar y rechequear.
+        recover_from_anr("la pantalla de llamada no cerró")
     return not call_screen_visible()
 
 
@@ -1117,7 +1155,7 @@ def ring_answer_flow() -> None:
         cleanup_tuya()
         return
 
-    if not wait_for_connection(timeout=15.0):
+    if not wait_for_connection(timeout=25.0):
         logger.error("❌ La llamada no llegó a conectarse; colgando.")
         hang_up_doorbell()
         cleanup_tuya()
@@ -1540,6 +1578,7 @@ def monitor_loop() -> None:
 
     was_online: bool = is_device_online(doorbell_ip)
     last_trigger: float = 0.0
+    prev_call_visible: bool = False
     failures: int = 0
     adb_misses: int = 0
     loop_count: int = 0
@@ -1604,7 +1643,15 @@ def monitor_loop() -> None:
             if (time.time() - started) >= STARTUP_GRACE:
                 call_ring = call_screen_visible()
 
-            ring_detected: bool = notif_ring or call_ring
+            # Sólo el FLANCO DE SUBIDA dispara: si la pantalla de llamada
+            # queda abierta tras un flujo fallido (ej. ANR sin cerrar), el
+            # cooldown de 60 s vencía y el monitor re-atendía la misma
+            # llamada muerta (real 2026-12-13, 11:55:47). Un timbre nuevo
+            # siempre abre la pantalla desde cero, así que genera flanco.
+            call_ring_edge: bool = call_ring and not prev_call_visible
+            prev_call_visible = call_ring
+
+            ring_detected: bool = notif_ring or call_ring_edge
 
             # Fase 2: resolver la IP actual a partir de la MAC estable (máx. cada 2 min).
             if doorbell_mac and not current_online and (time.time() - last_mac_resolve) > 120:

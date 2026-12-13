@@ -8,6 +8,15 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.19 — ANR verificado, sin re-atender llamadas muertas y menos dumps al atender
+
+Toque real 2026-12-13 11:54: se detectó por pantalla de llamada y se atendió por nodo al habilitarse (del lado del timbre la cámara se abrió), pero la app se colgó al mostrar el video (ANR) y nunca llegó a conectada en pantalla.
+
+- **Recuperación ANR verificada con reintentos:** tras "Esperar" se espera 5 s y se re-vuelca; "Cerrar app" se reintenta hasta 3 veces verificando que el diálogo desaparezca (un toque en plena transición caía sobre la ventana de abajo y el proceso sobrevivía).
+- **ANR después del tap de colgar:** el diálogo puede aparecer recién ~5 s después del tap bloqueado; `hang_up_doorbell()` ahora chequea ANR tras tocar (nodo, notificación y respaldo) y `wait_for_call_end()` también recupera si la pantalla no cierra.
+- **Sin re-atender la misma llamada:** la detección por actividad dispara sólo en el flanco de subida (la pantalla estaba abierta → no vuelve a disparar tras el cooldown, como pasó a las 11:55:47).
+- **Menos volcados durante la negociación:** esperar `enabled=true` cada 1,2 s (antes 0,6 s) y conectar con dumps cada ~5 s (máx. 5) en 25 s (antes 15 s): cada dump carga el hilo de UI mientras Tuya abre el video.
+
 ## 🆕 v3.5.18 — Ping de diagnóstico tolerante a la radio dormida del timbre
 
 - `is_device_online()` pasa de 1 paquete/1 s a **2 paquetes/2 s**: el M8 duerme la radio Wi-Fi entre ráfagas y el ping de un paquete lo daba por desconectado en falso (manual: 3/3 OK), con spam de "se ha desconectado" y escaneos de MAC innecesarios. El ping es sólo diagnóstico: la detección del toque sigue siendo por notificación + pantalla de llamada.
