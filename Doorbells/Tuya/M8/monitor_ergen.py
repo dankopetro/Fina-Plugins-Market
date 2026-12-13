@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import time
-import threading
 import shutil
 import subprocess
 import os
@@ -992,7 +991,7 @@ def call_screen_visible() -> bool:
 def wait_for_enabled_node(
     selectors: Tuple[List[str], List[str], List[str]],
     timeout: float = 20.0,
-    interval: float = 0.8,
+    interval: float = 1.2,
     first_xml: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Espera a que el nodo exista Y esté habilitado (`enabled=true`).
@@ -1001,8 +1000,8 @@ def wait_for_enabled_node(
     el botón verde con `enabled=false` y un spinner mientras negocia el canal
     de video. Android descarta los toques sobre un nodo deshabilitado, así que
     hay que esperar a que se habilite (~3 s) en vez de tocar a ciegas.
-    El intervalo es 0,8 s + lo que tarda el dump (antes 1,2 s): cada volcado
-    carga la negociación, pero a esta cadencia el dump ya domina el ciclo.
+    El intervalo es 1,2 s (probado en vivo en todas las llamadas exitosas;
+    a 0,8 s la app se trabó durante la negociación el 13:50 y el 13:56).
     `first_xml` reusa un dump ya hecho (chequeo ANR) como primer poll.
     """
     deadline: float = time.time() + timeout
@@ -1326,25 +1325,7 @@ def ring_answer_flow() -> None:
         print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
         return
 
-    # Sintetizar el saludo EN PARALELO con la negociación de la llamada
-    # (~3 s): cuando Tuya conecta, el WAV ya está listo y Fina habla al
-    # instante. Antes la síntesis iba en serie tras conectar (+1,4 s) y
-    # antes de eso utils.speak llegaba tarde/aplay (real 2026-12-13).
-    h: int = int(time.strftime("%H"))
-    saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
-    mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
-    logger.info(f"🗣️ Fina: '{mensaje}'")
-    synth_box: Dict[str, Optional[str]] = {"wav": None}
-
-    def _synth_doorbell_voice() -> None:
-        synth_box["wav"] = synthesize_doorbell_voice(mensaje)
-
-    synth_thread = threading.Thread(target=_synth_doorbell_voice, daemon=True)
-    synth_thread.start()
-
     if not wait_for_connection(timeout=25.0):
-        synth_thread.join(timeout=20)
-        _remove_wav(synth_box["wav"])
         logger.error("❌ La llamada no llegó a conectarse; colgando.")
         save_ui_diagnostics("connection_failed", LAST_UI_XML, "Sin timer/PTT tras 25s de negociación.")
         hang_up_doorbell()
@@ -1353,9 +1334,18 @@ def ring_answer_flow() -> None:
         print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
         return
 
-    synth_thread.join()
-    wav_path: Optional[str] = synth_box["wav"]
     logger.info("📞 Llamada conectada. Buscando el intercomunicador (PTT)...")
+
+    h: int = int(time.strftime("%H"))
+    saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
+    mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
+    logger.info(f"🗣️ Fina: '{mensaje}'")
+
+    # Sintetizar DESPUÉS de conectar (en serie): con el hilo de síntesis
+    # durante la negociación la app se trabó dos veces seguidas (13:50 y
+    # 13:56, piper a plena CPU mientras Tuya abre el canal de media).
+    # En serie suma ~1,4 s, pero es el patrón probado (12:46/13:05/13:26).
+    wav_path: Optional[str] = synthesize_doorbell_voice(mensaje)
 
     # PTT desde el dump que detectó la conexión (sin volcado nuevo), solo si
     # es muy reciente: los controles se ocultan solos a los pocos segundos y

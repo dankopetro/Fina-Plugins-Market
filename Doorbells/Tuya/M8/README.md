@@ -8,6 +8,12 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.26 — Síntesis serial tras conectar y poll de `enabled` a 1,2 s (la traba era esto, no la cadencia)
+
+- Dos llamadas seguidas se trabó la app tras atender (13:50 con dumps a 2,5 s **y** 13:56 ya de vuelta a 5 s): la cadencia quedó exonerada. El factor común nuevo era la **síntesis en hilo durante la negociación** (piper a plena CPU mientras Tuya abre el canal) y el poll de `enabled` a 0,8 s.
+- La síntesis vuelve a ser **serial tras detectar la conexión** (patrón de las llamadas exitosas 12:46/13:05/13:26; suma ~1,4 s) y el poll de `enabled` regresa a **1,2 s**.
+- Se mantienen: dumps de conexión cada 5 s, detección de trabamiento, recuperación post-colgar robusta y diagnóstico `connection_failed`.
+
 ## 🆕 v3.5.25 — Dumps de conexión de vuelta a 5 s (la app se trababa a 2,5 s) y recuperación robusta
 
 - **Causa de la traba (13:50):** atendió, nunca llegó a conectada en pantalla en 25 s y el tap de colgar dio timeout (hilo principal bloqueado). Las 3 llamadas exitosas previas usaron dumps cada 5 s; esta primera con 2,5 s se trabó durante la negociación.
