@@ -392,10 +392,16 @@ def setup_virtual_audio() -> None:
         logger.error(f"⚠️ Error setup audio: {e}")
 
 def is_device_online(ip: str) -> bool:
-    """Verifica conectividad IP rápida"""
+    """Verifica conectividad IP rápida.
+
+    El timbre M8 duerme la radio Wi-Fi entre ráfagas: un solo paquete con 1 s
+    de espera fallaba seguido (visto 2026-12-13: ping manual 3/3 OK mientras
+    el monitor lo daba por desconectado) y disparaba falsos "desconectado" y
+    escaneos por MAC. Con 2 paquetes y 2 s alcanza con que responda uno.
+    """
     if not ip: return False
     try:
-        res = subprocess.run(["ping", "-c", "1", "-W", "1", ip], capture_output=True, timeout=2) # type: ignore
+        res = subprocess.run(["ping", "-c", "2", "-W", "2", ip], capture_output=True, timeout=4) # type: ignore
         return res.returncode == 0
     except Exception:
         return False
