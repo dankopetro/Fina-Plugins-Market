@@ -230,12 +230,21 @@ class FakeAndroid:
 
 def _install(monitor: Any, fake: FakeAndroid) -> Dict[str, Any]:
     """Reemplaza dependencias externas del monitor por dobles de prueba."""
-    captured: Dict[str, Any] = {"speak": [], "diag": [], "notify": []}
+    captured: Dict[str, Any] = {"speak": [], "diag": [], "notify": [], "synth": [], "play": []}
 
     monkeypatch = [
         ("adb", fake),
         ("speak_local", lambda text: captured["speak"].append(text)),
-        ("route_virtual_mic", lambda: None),
+        ("route_virtual_mic", lambda: True),
+        ("restore_default_source", lambda: captured["notify"].append(("restore_source", {}))),
+        (
+            "synthesize_doorbell_voice",
+            lambda text: (captured["synth"].append(text), "fake.wav")[1],
+        ),
+        (
+            "play_to_virtual_sink",
+            lambda wav: (fake.events.append("play_virtual_sink"), captured["play"].append(wav), True)[2],
+        ),
         ("api_notify", lambda endpoint, data: captured["notify"].append((endpoint, data))),
         ("save_ui_diagnostics", lambda tag, xml, extra="": captured["diag"].append(tag)),
         ("ensure_screen_awake", lambda: None),
@@ -277,17 +286,25 @@ def test_ciclo_completo() -> None:
     assert "tap_disabled" not in fake.events, f"Se tocó un nodo deshabilitado: {fake.events}"
     assert "tap_ptt" not in fake.events, f"Se tocó la barra del PTT: {fake.events}"
 
-    order = [e for e in fake.events if e in ("answered_shade", "connected", "hung_up") or e.startswith("ptt_")]
+    order = [
+        e
+        for e in fake.events
+        if e in ("answered_shade", "connected", "hung_up", "play_virtual_sink") or e.startswith("ptt_")
+    ]
     assert order == [
         "answered_shade",
         "connected",
         f"ptt_DOWN:{ptt[0]},{ptt[1]}",
+        "play_virtual_sink",
         f"ptt_UP:{ptt[0]},{ptt[1]}",
         "hung_up",
     ], order
 
-    assert captured["speak"], "No se emitió la voz de Fina"
-    assert "atendido" in captured["speak"][0].lower(), captured["speak"][0]
+    # La voz se sintetiza a WAV y se reproduce al sink virtual CON el PTT
+    # presionado (real 12:11: utils.speak llegaba tarde y sonaba por aplay).
+    assert captured["synth"] and "atendido" in captured["synth"][0].lower(), captured["synth"]
+    assert captured["play"] == ["fake.wav"], captured["play"]
+    assert not captured["speak"], f"No debía caer al fallback utils: {captured['speak']}"
     assert not [d for d in captured["diag"] if "failed" in d], f"Hubo diagnósticos de fallo: {captured['diag']}"
 
     print(f"OK ciclo completo: atender={shade_accept} ptt={ptt} colgar={hang}")
@@ -309,7 +326,8 @@ def test_espera_hasta_habilitado() -> None:
     assert "tap_disabled" not in fake.events, f"Se tocó antes de habilitarse: {fake.events}"
     assert fake.taps[0] == accept, f"Primer toque debía ser {accept}: {fake.taps}"
     assert f"ptt_DOWN:{ptt[0]},{ptt[1]}" in fake.events, fake.events
-    assert "atendido" in captured["speak"][0].lower(), captured["speak"][0] if captured["speak"] else ""
+    assert captured["synth"] and "atendido" in captured["synth"][0].lower(), captured["synth"]
+    assert captured["play"] == ["fake.wav"], captured["play"]
     print(f"OK espera enabled: primer toque={accept} tras habilitarse")
 
 
@@ -389,6 +407,7 @@ def test_sin_ptt_no_rompe() -> None:
     monitor.ring_answer_flow()
 
     assert "ptt_failed" in captured["diag"], captured["diag"]
+    assert not captured["play"], f"Sin PTT no debía reproducirse voz: {captured['play']}"
     assert fake.taps[-1] == _center(without_ptt, "com.tuya.smart:id/tv_doorbell_close")
     assert "hung_up" in fake.events, fake.events
     print("OK sin nodo PTT: diagnóstico ptt_failed y colgado por nodo")

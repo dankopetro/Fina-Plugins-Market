@@ -8,6 +8,14 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.21 — La voz de Fina llega al visitante: síntesis piper directa + paplay bloqueante al sink virtual
+
+Medido en vivo (2026-12-13, 12:11, ciclo completo OK pero sin voz en el timbre): el PTT se soltaba ~1,4 s después de pedir la voz y `utils.py` recién terminaba de importar 4,5 s más tarde; además `utils.speak` reproduce con `aplay`, que ignora el sink virtual.
+
+- **Síntesis antes de presionar:** `synthesize_doorbell_voice()` invoca Piper directo (con `LD_LIBRARY_PATH` y `espeak-ng-data` bundleados, igual que `utils.py`; 1,5 s medidos) apenas conecta la llamada.
+- **Reproducción bloqueante al destino correcto:** `paplay --device=FinaVoice <wav>` con espera real, **con el PTT presionado**; recién ahí se suelta. Fallback degradado a `utils.speak` con espera larga si la síntesis falla.
+- **`route_virtual_mic` con reintentos y log:** busca el stream de Waydroid durante ~3 s y lo mueve a `FinaVoice.monitor`; si no aparece, cambia la fuente por defecto y la restaura al soltar el PTT.
+
 ## 🆕 v3.5.20 — El panel de la UI se cierra también cuando no se puede atender
 
 - Los caminos "no se pudo atender" (botón que nunca se habilita / recuperación de ANR) y "excepción en el flujo" ahora emiten `doorbell-hangup`: sin ese evento el overlay de la UI quedaba abierto en "Iniciando Enlace..." para siempre (real 2026-12-13, 11:55).

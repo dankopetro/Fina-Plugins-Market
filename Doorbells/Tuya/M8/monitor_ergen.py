@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import time
+import shutil
 import subprocess
 import os
 import sys
@@ -547,6 +548,122 @@ def speak_local(text: str) -> None:
     except Exception as e:
         logger.warning(f"No se pudo invocar utils.py speak: {e}")
     print(f"(LOG) {text}")
+
+
+def _find_piper() -> Optional[str]:
+    """Localiza el binario de Piper (mismas rutas que usa utils.py)."""
+    candidates: List[str] = [
+        shutil.which("piper") or "",
+        shutil.which("piper-x86_64-unknown-linux-gnu") or "",
+        "/usr/lib/fina-ergen/binaries/piper-x86_64-unknown-linux-gnu",
+        "/usr/lib/fina-ergen/binaries/piper",
+        "/usr/lib/fina-ergen/_up_/binaries/piper-x86_64-unknown-linux-gnu",
+        "/usr/bin/piper-x86_64-unknown-linux-gnu",
+        "/usr/bin/piper",
+        "/usr/local/bin/piper",
+        str(Path.home() / ".local" / "bin" / "piper"),
+    ]
+    root: Optional[str] = find_project_root()
+    if root:
+        candidates += [
+            os.path.join(root, "binaries", "piper-x86_64-unknown-linux-gnu"),
+            os.path.join(root, "binaries", "piper", "piper"),
+            os.path.join(root, "piper-x86_64-unknown-linux-gnu"),
+            os.path.join(root, "piper"),
+        ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _find_voice_model() -> Optional[str]:
+    """Modelo de voz en español ya descargado (el mismo que terminó usando utils)."""
+    vm_dir: Path = Path.home() / ".config" / "Fina" / "voice_models"
+    if not vm_dir.is_dir():
+        return None
+    for preferred in ("es_AR-daniela-high.onnx", "es_MX-ald-medium.onnx"):
+        cand: Path = vm_dir / preferred
+        if cand.is_file():
+            return str(cand)
+    for pattern in ("es_*-high.onnx", "es_*-medium.onnx", "es_*.onnx", "*.onnx"):
+        hits: List[Path] = sorted(vm_dir.glob(pattern))
+        if hits:
+            return str(hits[0])
+    return None
+
+
+def synthesize_doorbell_voice(text: str) -> Optional[str]:
+    """Sintetiza el saludo a WAV con Piper directo, SIN pasar por utils.py.
+
+    Medido en vivo (2026-12-13, 12:11): `utils.py speak` tarda ~4,5 s sólo en
+    importar, y el PTT se soltaba antes de que Fina empezara a hablar. Además
+    utils reproduce con `aplay`, que ignora el sink virtual. Acá se sintetiza
+    ANTES de presionar el PTT y se reproduce bloqueante al sink FinaVoice.
+    """
+    piper: Optional[str] = _find_piper()
+    model: Optional[str] = _find_voice_model()
+    if not piper or not model:
+        logger.warning(f"[UI] Piper no disponible para sintetizar (piper={piper}, modelo={model}).")
+        return None
+    wav_path: str = f"/tmp/fina_doorbell_voice_{os.getpid()}.wav"
+    try:
+        started: float = time.time()
+        # El binario piper de la app necesita sus libs (libpiper_phonemize) y
+        # los datos de espeak-ng-data bundleados, igual que hace utils.py.
+        env: Dict[str, str] = dict(os.environ)
+        piper_dir: str = os.path.dirname(piper)
+        libs_dir: str = ""
+        for libs in ("/usr/lib/fina-ergen/binaries/piper", os.path.join(piper_dir, "piper"), piper_dir):
+            if os.path.isfile(os.path.join(libs, "libpiper_phonemize.so.1")):
+                libs_dir = libs
+                break
+        cmd: List[str] = [piper, "--model", model, "--length_scale", "1.3"]
+        if libs_dir:
+            env["LD_LIBRARY_PATH"] = libs_dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+            espeak_data: str = os.path.join(libs_dir, "espeak-ng-data")
+            if os.path.isdir(espeak_data):
+                env["ESPEAK_DATA_PATH"] = espeak_data
+                cmd += ["--espeak-data", espeak_data]
+        cmd += ["--output_file", wav_path]
+        res = subprocess.run(
+            cmd,
+            input=text, capture_output=True, text=True, timeout=20, env=env,
+        )
+        if res.returncode == 0 and os.path.isfile(wav_path) and os.path.getsize(wav_path) > 0:
+            logger.info(f"[UI] Voz sintetizada en {time.time() - started:.1f}s ({os.path.getsize(wav_path)} bytes).")
+            return wav_path
+        logger.warning(f"[UI] Piper falló (rc={res.returncode}): {(res.stderr or '')[:200]}")
+    except Exception as e:
+        logger.warning(f"[UI] Error sintetizando voz: {e}")
+    return None
+
+
+def play_to_virtual_sink(wav_path: str) -> bool:
+    """Reproduce el WAV en el sink virtual y ESPERA a que termine (bloqueante).
+
+    paplay honra el destino (`--device=FinaVoice`); aplay no, por eso utils
+    no servía para esto. El llamador mantiene el PTT presionado mientras tanto.
+    """
+    try:
+        res = subprocess.run(
+            ["paplay", f"--device={VIRTUAL_SINK_NAME}", wav_path],
+            capture_output=True, timeout=25,
+        )
+        if res.returncode == 0:
+            return True
+        logger.warning(f"[UI] paplay falló (rc={res.returncode}): {(res.stderr or b'')[:200]!r}")
+    except Exception as e:
+        logger.warning(f"[UI] Error reproduciendo al sink virtual: {e}")
+    return False
+
+
+def _remove_wav(wav_path: Optional[str]) -> None:
+    if wav_path:
+        try:
+            os.remove(wav_path)
+        except Exception:
+            pass
 
 # ---------------------------------------------------------------------------
 # UI Automator: encontrar/tocar nodos por nombre (resource-id / texto / desc)
@@ -1169,6 +1286,18 @@ def ring_answer_flow() -> None:
         return
 
     logger.info("📞 Llamada conectada. Buscando el intercomunicador (PTT)...")
+
+    h: int = int(time.strftime("%H"))
+    saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
+    mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
+    logger.info(f"🗣️ Fina: '{mensaje}'")
+
+    # Sintetizar ANTES de presionar (real 2026-12-13, 12:11): con utils.speak
+    # el PTT se soltaba ~1,4 s después de pedir la voz y ésta recién arrancaba
+    # 4,5 s más tarde (import de utils), ya con el canal cerrado. Con el WAV
+    # listo, la reproducción es inmediata y bloqueante (paplay espera).
+    wav_path: Optional[str] = synthesize_doorbell_voice(mensaje)
+
     ptt_node: Optional[Dict[str, Any]] = wait_for_node(PTT_SELECTORS, timeout=8.0)
     if not ptt_node:
         # La barra de llamada se oculta sola: revelarla y reintentar.
@@ -1179,30 +1308,34 @@ def ring_answer_flow() -> None:
     if not ptt_node:
         logger.warning("[UI] Sin nodo PTT: se omite la voz (no se toca a ciegas).")
         save_ui_diagnostics("ptt_failed", ui_dump(), "No se encontró fl_single_talk.")
+        _remove_wav(wav_path)
     else:
         logger.info(f"[UI] PTT encontrado: id={ptt_node['id'] or '—'} bounds={ptt_node['bounds']}")
+        route_virtual_mic()
         token: Optional[Dict[str, Any]] = start_press(ptt_node)
         if token:
-            time.sleep(1.5)  # margen para que Android abra el micrófono
-            route_virtual_mic()
-
-            h: int = int(time.strftime("%H"))
-            saludo: str = "buenos días" if 6 <= h < 12 else "buenas tardes" if 12 <= h < 20 else "buenas noches"
-            mensaje: str = f"{saludo}. En unos segundos serás atendido. Gracias."
-
-            logger.info(f"🗣️ Fina: '{mensaje}'")
             api_notify("state", {"status": "speaking", "process": mensaje})
-
-            os.environ["PULSE_SINK"] = VIRTUAL_SINK_NAME
             try:
-                speak_local(mensaje)
-            except Exception:
-                pass
+                played: bool = bool(wav_path) and play_to_virtual_sink(wav_path or "")
+                if not played:
+                    # Fallback degradado: utils.speak (async, aplay a parlantes)
+                    # no garantiza nada; se mantiene el PTT presionado una
+                    # espera larga para que al menos parte de la frase salga.
+                    logger.warning("[UI] Sin reproducción al sink virtual; fallback utils con espera larga.")
+                    os.environ["PULSE_SINK"] = VIRTUAL_SINK_NAME
+                    try:
+                        speak_local(mensaje)
+                    except Exception:
+                        pass
+                    finally:
+                        os.environ.pop("PULSE_SINK", None)
+                    time.sleep(7)
             finally:
-                os.environ.pop("PULSE_SINK", None)
-
-            time.sleep(0.8)
-            end_press(token)
+                end_press(token)
+                restore_default_source()
+                _remove_wav(wav_path)
+        else:
+            _remove_wav(wav_path)
 
     logger.info("⏳ Manteniendo la llamada 10s para escuchar al visitante...")
     time.sleep(10)
@@ -1222,30 +1355,78 @@ def ring_answer_flow() -> None:
     logger.info("✅ Ciclo de timbre completado exitosamente.")
 
 
-def route_virtual_mic() -> None:
-    """Enruta la captura de audio de Waydroid al monitor del sink virtual."""
-    try:
-        virtual_source: str = subprocess.check_output(
-            "LC_ALL=C pactl list short sources | grep 'FinaVoice.monitor' | cut -f1",
-            shell=True,
-        ).decode().strip()
-        output: str = subprocess.check_output(
-            "LC_ALL=C pactl list source-outputs", shell=True
-        ).decode()
-        waydroid_id: Optional[str] = None
-        if "Waydroid" in output:
+_PREV_DEFAULT_SOURCE: Optional[str] = None
+
+
+def route_virtual_mic(retries: int = 6, delay: float = 0.5) -> bool:
+    """Enruta la captura de audio de Waydroid a FinaVoice.monitor, con reintentos.
+
+    La versión anterior hacía UN intento en silencio total: si el stream de
+    Waydroid todavía no existía, el mic quedaba en el físico y el visitante
+    no escuchaba a Fina. Ahora reintenta ~3 s logueando cada paso y, si no
+    aparece el stream, cambia la fuente por defecto (restaurada tras soltar
+    el PTT con `restore_default_source()`).
+    """
+    global _PREV_DEFAULT_SOURCE
+    for attempt in range(retries):
+        try:
+            virtual_source: str = subprocess.check_output(
+                "LC_ALL=C pactl list short sources | grep 'FinaVoice.monitor' | cut -f1",
+                shell=True,
+            ).decode().strip()
+            output: str = subprocess.check_output(
+                "LC_ALL=C pactl list source-outputs", shell=True
+            ).decode()
+            waydroid_id: Optional[str] = None
             for block in re.split(r"(?:Source Output|Salida de fuente) #", output):
-                if "Waydroid" in block:
+                if "Waydroid" in block or "waydroid" in block:
                     waydroid_id = block.split("\n")[0].strip()
                     break
-        if waydroid_id and virtual_source:
+            if waydroid_id and virtual_source:
+                subprocess.run(
+                    f"pactl move-source-output {waydroid_id} {virtual_source}",
+                    shell=True, capture_output=True,
+                )
+                logger.info(f"[UI] Mic de Waydroid enrutado a {VIRTUAL_SINK_NAME}.monitor (stream {waydroid_id}).")
+                return True
+        except Exception:
+            pass
+        time.sleep(delay)
+
+    # Fallback: que toda captura nueva (la que abre Tuya al presionar) nazca
+    # desde el monitor virtual. Se restaura en restore_default_source().
+    try:
+        prev: str = subprocess.run(
+            ["pactl", "get-default-source"], capture_output=True, text=True, timeout=4
+        ).stdout.strip()
+        if prev and VIRTUAL_SINK_NAME not in prev:
+            _PREV_DEFAULT_SOURCE = prev
             subprocess.run(
-                f"pactl move-source-output {waydroid_id} {virtual_source}",
-                shell=True,
-                capture_output=True,
+                ["pactl", "set-default-source", f"{VIRTUAL_SINK_NAME}.monitor"],
+                capture_output=True, timeout=4,
             )
+            logger.warning(f"[UI] Sin stream de Waydroid visible; fuente por defecto -> {VIRTUAL_SINK_NAME}.monitor (antes: {prev}).")
+            return True
     except Exception:
         pass
+
+    logger.warning("[UI] No se pudo enrutar el mic de Waydroid al sink virtual; el visitante puede no escuchar a Fina.")
+    return False
+
+
+def restore_default_source() -> None:
+    """Restaura la fuente de captura previa al fallback de route_virtual_mic()."""
+    global _PREV_DEFAULT_SOURCE
+    if _PREV_DEFAULT_SOURCE:
+        try:
+            subprocess.run(
+                ["pactl", "set-default-source", _PREV_DEFAULT_SOURCE],
+                capture_output=True, timeout=4,
+            )
+            logger.info(f"[UI] Fuente de captura restaurada: {_PREV_DEFAULT_SOURCE}")
+        except Exception:
+            pass
+        _PREV_DEFAULT_SOURCE = None
 
 
 def ui_probe() -> None:
