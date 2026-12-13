@@ -8,6 +8,20 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.14 — Sin force-stop de Tuya y prueba virtual del ciclo
+
+- **Causa raíz de timbres perdidos:** el cleanup hacía `am force-stop com.tuya.smart`; Android deja el paquete en `stopped=true` y **no entrega push**, así que el siguiente toque nunca llegaba a Waydroid (verificado en vivo: `stopped=true`, 0 procesos, 0 notificaciones). Ahora el cleanup solo usa HOME/BACK.
+- **`ensure_tuya_running()`:** si Tuya no está corriendo, el monitor la relanza al detectar infraestructura viva y cada ~45 s durante la vigilancia.
+- **Sin píxeles fijos:** el respaldo de colgar es proporcional (0.25, 0.90) y el de PTT busca los nodos `fl_accept`/`speaker_accept` de la UI actual antes de cualquier respaldo.
+- **Prueba virtual nueva:** `test_ring_flow_sim.py` ejecuta el ciclo completo contra capturas reales de UI Automator con un Android simulado y verifica que atender/PTT/colgar caen en el centro exacto de sus nodos, incluyendo controles ocultos y ausencia de PTT.
+
+## 🆕 v3.5.13 — Colgar y PTT robustos, streamer sin churn
+
+- **Colgar:** reintenta revelando controles y solo busca en la sombra si no está en la pantalla de llamada; respaldo proporcional al botón real.
+- **PTT:** si la barra se oculta, la revela, rebusca el nodo y en esta UI de Tuya mantiene presionado `fl_accept`.
+- **Streamer:** instancia única con `flock` (se elimina `fuser -k`), backoff ante flujos cortos y sin `disconnect` de ADB (evita carreras con el watchdog).
+- **Arranque:** logs persistentes de script/streamer en `~/.config/Fina/Logs/`.
+
 ## 🆕 v3.5.12 — Arranque Android confiable y auto-reparación de ADB
 
 - **Espera realista:** el arranque en frío de Waydroid tarda más de 60 s. Ahora `wait_for_adb` espera **180 s** (y la infraestructura hasta **240 s**) mostrando progreso cada 15 s.

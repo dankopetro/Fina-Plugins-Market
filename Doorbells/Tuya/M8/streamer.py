@@ -46,16 +46,12 @@ def watchdog_routine() -> None:
 def capture_worker() -> None:
     """Captura continua de pantalla Android vía ADB + FFMPEG"""
     global _current_frame
-    print("🔁 [Capture] Iniciando motor de video MJPEG...")
+    print("🔁 [Capture] Iniciando motor de video MJPEG...", flush=True)
     
+    quick_fails: int = 0
     while _capture_active:
         target_adb: str = get_waydroid_ip()
-        # Reconexión limpia antes de capturar (evita quedarse en 'offline').
-        try:
-            subprocess.run(["adb", "disconnect", target_adb], capture_output=True, timeout=5)
-            subprocess.run(["adb", "connect", target_adb], capture_output=True, timeout=5)
-        except Exception:
-            pass
+        started: float = time.time()
         
         # ADB screenrecord a pipe
         cmd_adb: List[str] = [
@@ -73,16 +69,16 @@ def capture_worker() -> None:
         ]
 
         adb_p: Any = None 
-        ffmpeg_p: Any = None 
+        ffmpeg_p: Any = None
 
         try:
             adb_p = subprocess.Popen(cmd_adb, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             if adb_p.stdout is None:
-                continue
+                raise RuntimeError("adb exec-out sin stdout")
                 
             ffmpeg_p = subprocess.Popen(cmd_ffmpeg, stdin=adb_p.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             if ffmpeg_p.stdout is None:
-                continue
+                raise RuntimeError("ffmpeg sin stdout")
             
             boundary: bytes = b'--frame\r\n'
             buffer: bytearray = bytearray() # type: ignore
@@ -109,12 +105,39 @@ def capture_worker() -> None:
                         with _frame_lock:
                             _current_frame = part[jpeg_start:] # type: ignore
         except Exception as e:
-            print(f"⚠️ [Capture] Error de flujo: {e}")
+            print(f"⚠️ [Capture] Error de flujo: {e}", flush=True)
         finally:
-            if ffmpeg_p: ffmpeg_p.terminate()
-            if adb_p: adb_p.terminate()
+            for proc in (ffmpeg_p, adb_p):
+                if proc:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+            for proc in (ffmpeg_p, adb_p):
+                if proc:
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
         
-        time.sleep(2)
+        ran: float = time.time() - started
+        if ran < 8:
+            # Flujo demasiado corto: NO insistir en loop (el churn de
+            # exec-out/screenrecord en el dispositivo puede tumbar adbd).
+            # Backoff progresivo y reconexión ADB solo en este caso.
+            quick_fails += 1
+            print(f"⚠️ [Capture] Flujo corto ({ran:.1f}s), intento {quick_fails}. Reconectando ADB...", flush=True)
+            try:
+                subprocess.run(["adb", "connect", target_adb], capture_output=True, timeout=5)
+            except Exception:
+                pass
+            time.sleep(min(2 * quick_fails, 10))
+        else:
+            quick_fails = 0
+            time.sleep(2)
 
 class StreamingHandler(http.server.BaseHTTPRequestHandler):
     """Manejador HTTP para entrega MJPEG"""
@@ -171,12 +194,17 @@ class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 def main() -> None:
     """Arranque del servidor de video"""
-    # Limpiar puertos previos de forma segura
+    # Instancia única por flock (sin matar procesos ajenos con fuser,
+    # que dejaba procesos exec-out/screenrecord huerfanos en el dispositivo).
     try:
-        subprocess.run(["fuser", "-k", f"{HTTP_PORT}/tcp"], capture_output=True, check=False)
+        import fcntl
+        lock_fh = open("/tmp/fina_streamer.lock", "w")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("⚠️ Ya hay un streamer corriendo. Saliendo.", flush=True)
+        sys.exit(0)
     except Exception:
-        # Si fuser no existe o falla, intentamos seguir
-        pass
+        lock_fh = None  # type: ignore
     
     # Hilos de soporte
     try:
