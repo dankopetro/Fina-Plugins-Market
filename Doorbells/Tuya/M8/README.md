@@ -8,6 +8,10 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.29 — La batería del timbre vuelve a leerse (credenciales en settings)
+
+- `doorbell_status.py` ahora cae a `apis.TUYA_ACCESS_ID/SECRET/REGION/DEVICE_ID` en `settings.json` cuando falta `tuya_config.json` (el archivo se había perdido y el widget quedaba en el 90 % de ejemplo para siempre). La suscripción IoT Core del proyecto quedó reactivada, así que la consulta de estado por nube vuelve a responder el DP `wireless_electricity` con el último valor reportado por el equipo.
+
 ## 🆕 v3.5.28 — Modo `--liveview`: mostrar la cámara del timbre por voz dentro de la ventana post-toque
 
 - Nuevo modo `--liveview [mensaje_fallo]` pensado para el comando de voz *"mostrame el timbre"*: navega por nodos (`tv_enter_panel` «Ver el Dispositivo» → zona de video) y confirma con movimiento por captura + dump sin «en reposo». Solo funciona dentro de la ventana despierta posterior a un toque (probado: dormido no despierta por ningún canal).

@@ -37,12 +37,33 @@ def get_battery() -> str:
             config_path = p
             break
             
-    if not config_path:
+    config: Dict[str, Any] = {}
+    if config_path:
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                config = json.load(f)
+        except Exception:
+            config = {}
+
+    if not config.get("access_id"):
+        # Fallback: credenciales Tuya en settings.json (apis.TUYA_*)
+        try:
+            with open(os.path.join(config_dir, "settings.json"), "r", encoding="utf-8") as f:
+                apis: Dict[str, Any] = json.load(f).get("apis", {})
+            config = {
+                "access_id": apis.get("TUYA_ACCESS_ID", ""),
+                "access_secret": apis.get("TUYA_ACCESS_SECRET", ""),
+                "region_code": apis.get("TUYA_REGION", "us"),
+                "device_id": apis.get("TUYA_DEVICE_ID", ""),
+                "uid": apis.get("TUYA_UID"),
+            }
+        except Exception:
+            config = {}
+
+    if not config.get("access_id") or not config.get("device_id"):
         return "N/A"
-        
+
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            config: Dict[str, Any] = json.load(f)
 
         # Conectar a Tuya Cloud
         cloud = tinytuya.Cloud(
