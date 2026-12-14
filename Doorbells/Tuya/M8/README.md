@@ -8,6 +8,12 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.34 — La conexión tiene 50 s para concretarse (y el panel avisa si no llega)
+
+- **`wait_for_connection` 25→50 s:** el 2026-12-14 12:22 la negociación seguía en «Llamando en progreso…» a los 25 s y el monitor colgaba — el usuario veía el panel sin video y creyó que el stream estaba roto (el streamer andaba: la pantalla de llamada era la que no tenía canal de media). Ahora Tuya tiene 50 s, igual que `--liveview`.
+- **Evento `doorbell-connection-failed`** al vencer el plazo (antes de colgar): la UI muestra el motivo honesto (*«La llamada no llegó a conectarse con el timbre. Sin video en vivo.»*) en vez de una pantalla muda.
+- **`tap_node` con timeout 10 s + 1 reintento:** el tap de colgar de las 12:22:38 travó los 6 s anteriores (ADB lento con la app decodificando).
+
 ## 🆕 v3.5.33 — `--liveview` ya no corta la sesión que está conectando (y stream sin reopens cada 3 min)
 
 - **Bug corregido (visto en vivo 11:42):** si Tuya tardaba en conectar («configurando transmisión»), el plazo de 25 s vencía y el propio proceso salía con BACK, **cortando la vista que el usuario estaba mirando**. Ahora el plazo es 60 s con chequeos por dump sin «en reposo» cada ~8 s y **nunca sale con BACK ante la duda**: la página del dispositivo queda como está y cierra el usuario con el comando/botón de cierre.

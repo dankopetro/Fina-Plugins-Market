@@ -889,13 +889,19 @@ def tap_node(node: Dict[str, Any]) -> bool:
         f"bounds={node['bounds']} → ({x},{y})"
     )
     try:
-        # 6s: con la app ocupada decodificando video, ADB puede tardar en
-        # devolver el OK del `input tap` (timeout de 4s visto en vivo).
-        adb(["shell", "input", "tap", str(x), str(y)], timeout=6)
+        # 10s + 1 reintento: con la app ocupada decodificando video, ADB puede
+        # tardar en devolver el OK del `input tap` (timeouts de 4s y 6s vistos
+        # en vivo: 2026-12-14 12:22 el tap de colgar travó los 6s).
+        adb(["shell", "input", "tap", str(x), str(y)], timeout=10)
         return True
     except Exception as e:
-        logger.warning(f"[UI] Falló el tap en ({x},{y}): {e}")
-        return False
+        logger.warning(f"[UI] Falló el tap en ({x},{y}): {e}; reintentando una vez...")
+        try:
+            adb(["shell", "input", "tap", str(x), str(y)], timeout=10)
+            return True
+        except Exception as e2:
+            logger.warning(f"[UI] Reintento del tap en ({x},{y}) también falló: {e2}")
+            return False
 
 
 def tap_screen(rx: float, ry: float) -> bool:
@@ -1233,7 +1239,7 @@ def wait_for_enabled_node(
     return None
 
 
-def wait_for_connection(timeout: float = 25.0, interval: float = 1.2) -> bool:
+def wait_for_connection(timeout: float = 50.0, interval: float = 1.2) -> bool:
     """Espera a que la llamada quede conectada (timer + barra de intercomunicador).
 
     La espera se monitorea por captura de pantalla (liviana, sin recorrer la
@@ -1242,7 +1248,7 @@ def wait_for_connection(timeout: float = 25.0, interval: float = 1.2) -> bool:
     Tuya durante la negociación correlacionan con la cantidad de volcados en
     esa ventana (≤5 siempre conectó; ≥7 siempre se trabó, en todas las
     versiones). Dos volcados vacíos seguidos = probable trabamiento: se
-    intenta recuperar del ANR en vez de quemar los 25 s.
+    intenta recuperar del ANR en vez de quemar los 50 s.
     """
     deadline: float = time.time() + timeout
     last_dump: float = 0.0
@@ -1555,9 +1561,15 @@ def ring_answer_flow() -> None:
         print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
         return
 
-    if not wait_for_connection(timeout=25.0):
+    if not wait_for_connection(timeout=50.0):
         logger.error("❌ La llamada no llegó a conectarse; colgando.")
-        save_ui_diagnostics("connection_failed", LAST_UI_XML, "Sin timer/PTT tras 25s de negociación.")
+        save_ui_diagnostics("connection_failed", LAST_UI_XML, "Sin timer/PTT tras 50s de negociación.")
+        # Avisar a la UI ANTES de colgar: el panel muestra el motivo honesto
+        # (sin video en vivo) en vez de una pantalla muda (real 12:22: la
+        # negociación venció a los 25s con "Llamando en progreso..." y el
+        # usuario creyó que el stream de Fina estaba roto).
+        api_notify("command", {"name": "doorbell-connection-failed", "payload": {}})
+        print(json.dumps({"type": "event", "name": "doorbell-connection-failed", "payload": {}}), flush=True)
         hang_up_doorbell()
         cleanup_tuya()
         api_notify("command", {"name": "doorbell-hangup", "payload": {}})
