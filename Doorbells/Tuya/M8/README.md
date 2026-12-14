@@ -8,6 +8,11 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.35 — La vista en vivo espera la negociación del canal cifrado (y avisa si el timbre se duerme)
+
+- **Bug corregido (visto en vivo 20:42):** tras colgar, Tuya muestra *«Está construyendo un canal cifrado…»* y el timbre se durmió a mitad de la negociación (*«El dispositivo está en reposo»*) dejando el spinner eterno. El chequeo «sin reposo» además **confirmaba en falso** durante la negociación (sin «en reposo» todavía) y el proceso terminaba sin avisar.
+- **Ahora:** los textos de negociación (`canal cifrado`, `configurando`, `recuperando`, `conectando`) cuentan como *en curso*; si persisten >20 s se re-toca el centro de video **una sola vez**; si el dump dice «en reposo» (equipo dormido) o vence el plazo de 60 s, **salida honesta**: mensaje hablado localizado + cierre del panel (`doorbell-close-window`) en vez de pantalla muda.
+
 ## 🆕 v3.5.34 — La conexión tiene 50 s para concretarse (y el panel avisa si no llega)
 
 - **`wait_for_connection` 25→50 s:** el 2026-12-14 12:22 la negociación seguía en «Llamando en progreso…» a los 25 s y el monitor colgaba — el usuario veía el panel sin video y creyó que el stream estaba roto (el streamer andaba: la pantalla de llamada era la que no tenía canal de media). Ahora Tuya tiene 50 s, igual que `--liveview`.

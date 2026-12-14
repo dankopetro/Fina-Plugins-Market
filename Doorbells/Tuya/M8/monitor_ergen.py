@@ -1053,6 +1053,23 @@ def _screencap_state() -> str:
         return "unknown"
 
 
+def _liveview_fail_exit(fail_msg: str) -> bool:
+    """Salida honesta del intento de vista en vivo: aviso hablado + cierre del panel.
+
+    Sin esto el panel quedaba mostrando el spinner/"en reposo" para siempre
+    (real 2026-12-14 20:42: "Está construyendo un canal cifrado..." y el
+    timbre se durmió a mitad de la negociación).
+    """
+    if fail_msg:
+        speak_local(fail_msg)
+    try:
+        api_notify("command", {"name": "doorbell-close-window", "payload": {}})
+        print(json.dumps({"type": "event", "name": "doorbell-close-window", "payload": {}}), flush=True)
+    except Exception:
+        pass
+    return False
+
+
 def liveview_doorbell(fail_msg: str = "") -> bool:
     """Abre la vista en vivo del timbre desde el home (ventana post-toque).
 
@@ -1081,9 +1098,7 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
         node = find_node(xml, enter_selectors) if xml else None
     if not node:
         logger.warning("[UI] No se encontró 'Ver el Dispositivo' en el home de Tuya.")
-        if fail_msg:
-            speak_local(fail_msg)
-        return False
+        return _liveview_fail_exit(fail_msg)
 
     tap_node(node)
     logger.info("[UI] Abriendo página del dispositivo (Ver el Dispositivo)...")
@@ -1102,10 +1117,20 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
     # chequeos periódicos sin "en reposo". NUNCA salir con BACK al fallar:
     # si Tuya todavía está conectando ("configurando transmisión"), un BACK
     # nuestro corta la sesión que el usuario está mirando (real 11:42).
+    # Textos de negociación ("canal cifrado", "configurando", ...) = EN
+    # CURSO, no éxito: antes el chequeo "sin reposo" confirmaba en falso
+    # mientras Tuya construía el canal y el timbre se dormía a mitad de
+    # camino dejando el spinner eterno (real 20:42-20:43). Si persiste
+    # >20 s se re-toca el centro de video una sola vez; si el dump dice
+    # "en reposo", el equipo ya se durmió: salida honesta.
+    negotiating_texts: Tuple[str, ...] = ("canal cifrado", "configurando", "recuperando", "conectando")
     deadline: float = time.time() + 60
     prev_gray = None
     moving_polls: int = 0
     last_check: float = 0.0
+    negotiating_since: Optional[float] = None
+    retapped: bool = False
+    device_asleep: bool = False
     while time.time() < deadline:
         img = _screencap_img()
         if img is not None:
@@ -1117,8 +1142,8 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
                     moving_polls += 1
                     if moving_polls >= 2:
                         xml2: Optional[str] = ui_dump(timeout=4.0)
-                        if xml2 and "en reposo" not in xml2:
-                            logger.info("[UI] Vista en vivo del timbre confirmada (movimiento + sin reposo).")
+                        if xml2 and "en reposo" not in xml2 and not any(t in xml2.lower() for t in negotiating_texts):
+                            logger.info("[UI] Vista en vivo del timbre confirmada (movimiento + sin reposo ni negociación).")
                             return True
                         moving_polls = 0
                 else:
@@ -1129,17 +1154,38 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
         if time.time() - last_check >= 8:
             last_check = time.time()
             xml3: Optional[str] = ui_dump(timeout=4.0)
-            if xml3 and "en reposo" not in xml3 and "TRCTSmartCameraPanelActivity" in focused_activity():
-                logger.info("[UI] Vista en vivo del timbre confirmada por dump (sin reposo en página del dispositivo).")
-                return True
+            if xml3:
+                low3: str = xml3.lower()
+                if "en reposo" in low3:
+                    logger.warning("[UI] El dispositivo entró en reposo durante la negociación de la vista en vivo.")
+                    device_asleep = True
+                    break
+                if any(t in low3 for t in negotiating_texts):
+                    now_n: float = time.time()
+                    if negotiating_since is None:
+                        negotiating_since = now_n
+                        logger.info("[UI] Tuya está construyendo el canal de video (negociación en curso)...")
+                    elif now_n - negotiating_since > 20 and not retapped:
+                        retapped = True
+                        logger.info("[UI] La negociación persiste >20s; re-tocando el centro de video una vez.")
+                        try:
+                            adb(["shell", "input", "tap", "225", "389"], timeout=10)
+                        except Exception as e:
+                            logger.warning(f"[UI] El re-toque del centro de video falló: {e}")
+                elif "TRCTSmartCameraPanelActivity" in focused_activity():
+                    logger.info("[UI] Vista en vivo del timbre confirmada por dump (sin reposo ni negociación).")
+                    return True
+                else:
+                    negotiating_since = None
         time.sleep(0.8)
 
-    logger.warning("[UI] La cámara del timbre no despertó (¿fuera de la ventana post-toque?).")
+    if device_asleep:
+        logger.warning("[UI] La cámara del timbre se durmió antes de completar el canal de video.")
+    else:
+        logger.warning("[UI] La cámara del timbre no despertó (¿fuera de la ventana post-toque?).")
     # Sin BACK a propósito: la página del dispositivo puede estar todavía
-    # conectando; que cierre el usuario con el comando/botón de cierre.
-    if fail_msg:
-        speak_local(fail_msg)
-    return False
+    # conectando; el panel se cierra con aviso hablado (ver _liveview_fail_exit).
+    return _liveview_fail_exit(fail_msg)
 
 
 def close_liveview() -> bool:
