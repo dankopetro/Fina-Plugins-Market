@@ -8,6 +8,11 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.28 — Modo `--liveview`: mostrar la cámara del timbre por voz dentro de la ventana post-toque
+
+- Nuevo modo `--liveview [mensaje_fallo]` pensado para el comando de voz *"mostrame el timbre"*: navega por nodos (`tv_enter_panel` «Ver el Dispositivo» → zona de video) y confirma con movimiento por captura + dump sin «en reposo». Solo funciona dentro de la ventana despierta posterior a un toque (probado: dormido no despierta por ningún canal).
+- Si no despierta, habla el mensaje de fallo recibido (ya localizado por el handler de Fina) y vuelve al home.
+
 ## 🆕 v3.5.27 — Esperas por captura de pantalla, confirmaciones por UI Automator (cero dumps durante la negociación)
 
 La traba de Tuya tras atender volvió con síntesis serial y cadencia 5 s (14:14). Revisando el historial: conectó siempre con ≤5 dumps durante la negociación y se trabó siempre con ≥7, en todas las versiones. Además, la edición 3.5.25 había dejado por error DOS volcados por intervalo en `wait_for_connection` (corregido acá de paso).

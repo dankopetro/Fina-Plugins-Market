@@ -988,6 +988,23 @@ def call_screen_visible() -> bool:
     return CALL_ACTIVITY_HINT.lower() in focused_activity().lower()
 
 
+def _screencap_img():
+    """Captura de pantalla cruda (BGR) o None. No recorre la UI de la app."""
+    try:
+        import cv2
+        import numpy as np
+
+        res = subprocess.run(
+            ["adb", "-s", WAYDROID_ADB_DEFAULT, "exec-out", "screencap", "-p"],
+            capture_output=True, timeout=6,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        return cv2.imdecode(np.frombuffer(res.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
 def _screencap_state() -> str:
     """Estado de la pantalla de llamada por captura (sin UI Automator).
 
@@ -998,16 +1015,7 @@ def _screencap_state() -> str:
     con un dump puntual (enabled/PTT por nodo, como siempre).
     """
     try:
-        import cv2
-        import numpy as np
-
-        res = subprocess.run(
-            ["adb", "-s", WAYDROID_ADB_DEFAULT, "exec-out", "screencap", "-p"],
-            capture_output=True, timeout=6,
-        )
-        if res.returncode != 0 or not res.stdout:
-            return "unknown"
-        img = cv2.imdecode(np.frombuffer(res.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+        img = _screencap_img()
         if img is None or img.shape[0] < 772 or img.shape[1] < 450:
             return "unknown"
         patch = img[731:752, 326:348].astype(int)  # centro del botón verde (337,741)
@@ -1021,6 +1029,84 @@ def _screencap_state() -> str:
         return "incoming_disabled"
     except Exception:
         return "unknown"
+
+
+def liveview_doorbell(fail_msg: str = "") -> bool:
+    """Abre la vista en vivo del timbre desde el home (ventana post-toque).
+
+    Por nodos: home -> tv_enter_panel ("Ver el Dispositivo") -> zona de
+    video (nodo "en reposo") -> confirmar movimiento por captura + dump sin
+    reposo. Solo despierta si el timbre está en su ventana despierta tras un
+    toque; dormido, la app no lo puede despertar (probado en vivo).
+    """
+    ensure_screen_awake()
+    act: str = focused_activity()
+    if CALL_ACTIVITY_HINT.lower() in act.lower():
+        logger.info("[UI] Ya hay una llamada al frente; la vista ya está en pantalla.")
+        return True
+
+    enter_selectors: Tuple[List[str], List[str], List[str]] = (
+        ["com.tuya.smart:id/tv_enter_panel"],
+        ["ver el dispositivo"],
+        ["ver el dispositivo"],
+    )
+    xml: Optional[str] = ui_dump(timeout=4.0)
+    node: Optional[Dict[str, Any]] = find_node(xml, enter_selectors) if xml else None
+    if not node:
+        adb(["shell", "am", "start", "-n", "com.tuya.smart/com.thingclips.smart.hometab.activity.FamilyHomeActivity"], timeout=8)
+        time.sleep(2.5)
+        xml = ui_dump(timeout=4.0)
+        node = find_node(xml, enter_selectors) if xml else None
+    if not node:
+        logger.warning("[UI] No se encontró 'Ver el Dispositivo' en el home de Tuya.")
+        if fail_msg:
+            speak_local(fail_msg)
+        return False
+
+    tap_node(node)
+    logger.info("[UI] Abriendo página del dispositivo (Ver el Dispositivo)...")
+    time.sleep(3.0)
+
+    xml = ui_dump(timeout=4.0)
+    reposo_selectors: Tuple[List[str], List[str], List[str]] = ([], ["en reposo"], ["en reposo"])
+    zone: Optional[Dict[str, Any]] = find_node(xml, reposo_selectors) if xml else None
+    if zone:
+        tap_node(zone)
+    else:
+        logger.info("[UI] Sin nodo 'en reposo' en la página del dispositivo; tocando centro de video.")
+        adb(["shell", "input", "tap", "225", "389"], timeout=6)
+
+    # Confirmar video en movimiento por captura (sin dumps repetidos)
+    deadline: float = time.time() + 25
+    prev_gray = None
+    moving_polls: int = 0
+    while time.time() < deadline:
+        img = _screencap_img()
+        if img is not None:
+            try:
+                import cv2
+
+                gray = cv2.cvtColor(cv2.resize(img, (112, 205)), cv2.COLOR_BGR2GRAY).astype(int)
+                if prev_gray is not None and float(abs(gray - prev_gray).mean()) > 1.2:
+                    moving_polls += 1
+                    if moving_polls >= 2:
+                        xml2: Optional[str] = ui_dump(timeout=4.0)
+                        if xml2 and "en reposo" not in xml2:
+                            logger.info("[UI] Vista en vivo del timbre confirmada (movimiento + sin reposo).")
+                            return True
+                        moving_polls = 0
+                else:
+                    moving_polls = 0
+                prev_gray = gray
+            except Exception:
+                pass
+        time.sleep(0.8)
+
+    logger.warning("[UI] La cámara del timbre no despertó (¿fuera de la ventana post-toque?).")
+    adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=4)
+    if fail_msg:
+        speak_local(fail_msg)
+    return False
 
 
 def wait_for_enabled_node(
@@ -2065,6 +2151,18 @@ if __name__ == "__main__":
         cleanup_tuya()
         logger.info("✅ Colgado por nodo completado.")
         sys.exit(0)
+
+    if mode == "--liveview":
+        logger.info("🎥 [LIVEVIEW] Apertura de vista en vivo solicitada por voz...")
+        get_waydroid_ip()
+        try:
+            subprocess.run(["adb", "connect", WAYDROID_ADB_DEFAULT], capture_output=True, timeout=5)  # type: ignore
+        except Exception:
+            pass
+        _fail_msg: str = sys.argv[2] if len(sys.argv) > 2 else ""
+        _ok: bool = liveview_doorbell(_fail_msg)
+        print(json.dumps({"type": "event", "name": "doorbell-liveview", "payload": {"ok": _ok}}), flush=True)
+        sys.exit(0 if _ok else 1)
 
     if mode == "--trigger":
         logger.info("⚡ [TRIGGER] Activación manual solicitada desde la UI.")
