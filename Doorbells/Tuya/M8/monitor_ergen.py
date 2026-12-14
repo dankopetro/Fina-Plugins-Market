@@ -1092,10 +1092,14 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
         logger.info("[UI] Sin nodo 'en reposo' en la página del dispositivo; tocando centro de video.")
         adb(["shell", "input", "tap", "225", "389"], timeout=6)
 
-    # Confirmar video en movimiento por captura (sin dumps repetidos)
-    deadline: float = time.time() + 25
+    # Confirmar video en movimiento por captura (sin dumps repetidos) o por
+    # chequeos periódicos sin "en reposo". NUNCA salir con BACK al fallar:
+    # si Tuya todavía está conectando ("configurando transmisión"), un BACK
+    # nuestro corta la sesión que el usuario está mirando (real 11:42).
+    deadline: float = time.time() + 60
     prev_gray = None
     moving_polls: int = 0
+    last_check: float = 0.0
     while time.time() < deadline:
         img = _screencap_img()
         if img is not None:
@@ -1116,10 +1120,17 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
                 prev_gray = gray
             except Exception:
                 pass
+        if time.time() - last_check >= 8:
+            last_check = time.time()
+            xml3: Optional[str] = ui_dump(timeout=4.0)
+            if xml3 and "en reposo" not in xml3 and "TRCTSmartCameraPanelActivity" in focused_activity():
+                logger.info("[UI] Vista en vivo del timbre confirmada por dump (sin reposo en página del dispositivo).")
+                return True
         time.sleep(0.8)
 
     logger.warning("[UI] La cámara del timbre no despertó (¿fuera de la ventana post-toque?).")
-    adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=4)
+    # Sin BACK a propósito: la página del dispositivo puede estar todavía
+    # conectando; que cierre el usuario con el comando/botón de cierre.
     if fail_msg:
         speak_local(fail_msg)
     return False

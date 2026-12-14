@@ -8,6 +8,11 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.33 — `--liveview` ya no corta la sesión que está conectando (y stream sin reopens cada 3 min)
+
+- **Bug corregido (visto en vivo 11:42):** si Tuya tardaba en conectar («configurando transmisión»), el plazo de 25 s vencía y el propio proceso salía con BACK, **cortando la vista que el usuario estaba mirando**. Ahora el plazo es 60 s con chequeos por dump sin «en reposo» cada ~8 s y **nunca sale con BACK ante la duda**: la página del dispositivo queda como está y cierra el usuario con el comando/botón de cierre.
+- `screenrecord` se mantiene en `--time-limit 180`: probado en el dispositivo, Android/Waydroid rechaza límites mayores («outside acceptable range [1,180]») y el flujo quedaba muerto. El reinicio suave cada 180 s sigue siendo el comportamiento correcto.
+
 ## 🆕 v3.5.32 — Detección por actividad robusta: foco real entre todos los displays
 
 - `focused_activity()` ahora parsea **todos** los `mCurrentFocus` del volcado y prefiere el de Tuya. Antes tomaba solo el primero, que a veces es `FallbackHome`: el monitor quedó ciego a una llamada real en pantalla (2026-12-14 11:12, timbre tocado sin detectar pese a actividad al frente y video en vivo).
