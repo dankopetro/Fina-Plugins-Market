@@ -1109,6 +1109,35 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
     return False
 
 
+def close_liveview() -> bool:
+    """Sale de la vista en vivo del timbre (página del dispositivo) al home.
+
+    BACK desde TRCTSmartCameraPanelActivity vuelve a FamilyHomeActivity;
+    se verifica el foco posterior. No toca coordenadas: es la navegación
+    nativa de la propia app (salir de la página del dispositivo).
+    """
+    act: str = focused_activity()
+    if "TRCTSmartCameraPanelActivity" not in act:
+        logger.info("[UI] No está la página del dispositivo al frente; nada que cerrar.")
+        return False
+    # BACK puede caer primero en el nivel reproductor (RN): hasta 2 intentos
+    # verificando foco; si persiste, se navega al home explícitamente.
+    for attempt in range(2):
+        adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=4)
+        time.sleep(2.0)
+        act2: str = focused_activity()
+        if "FamilyHomeActivity" in act2 or "hometab" in act2.lower():
+            logger.info(f"[UI] Vista en vivo cerrada al home (intento {attempt + 1}).")
+            return True
+        logger.info(f"[UI] BACK #{attempt + 1} no salió del panel (foco: {act2}); reintentando...")
+    adb(["shell", "am", "start", "-n", "com.tuya.smart/com.thingclips.smart.hometab.activity.FamilyHomeActivity"], timeout=8)
+    time.sleep(2.0)
+    act3: str = focused_activity()
+    ok: bool = "FamilyHomeActivity" in act3 or "hometab" in act3.lower()
+    logger.info(f"[UI] Vista en vivo cerrada (vía home explícito); foco ahora: {act3} (ok={ok})")
+    return ok
+
+
 def wait_for_enabled_node(
     selectors: Tuple[List[str], List[str], List[str]],
     timeout: float = 20.0,
@@ -1370,6 +1399,11 @@ def _anr_recovery_after_tap(reason: str) -> None:
 def hang_up_doorbell() -> bool:
     """Cuelga la llamada tocando el nodo 'Colgar' (con fallbacks)."""
     ensure_screen_awake()
+
+    # Vista en vivo (no llamada): salir de la página del dispositivo al home.
+    if "TRCTSmartCameraPanelActivity" in focused_activity():
+        logger.info("[UI] Colgar desde vista en vivo: saliendo al home sin buscar nodo de llamada.")
+        return close_liveview()
 
     # 0) ANR: si el último dump es reciente y sin diálogo ANR, se saltea el
     #    volcado extra (el post-chequeo tras el tap cubre un ANR posterior).
@@ -2163,6 +2197,17 @@ if __name__ == "__main__":
         _ok: bool = liveview_doorbell(_fail_msg)
         print(json.dumps({"type": "event", "name": "doorbell-liveview", "payload": {"ok": _ok}}), flush=True)
         sys.exit(0 if _ok else 1)
+
+    if mode == "--liveview-close":
+        logger.info("🎥 [LIVEVIEW] Cierre de vista en vivo solicitado por voz...")
+        get_waydroid_ip()
+        try:
+            subprocess.run(["adb", "connect", WAYDROID_ADB_DEFAULT], capture_output=True, timeout=5)  # type: ignore
+        except Exception:
+            pass
+        _ok_close: bool = close_liveview()
+        print(json.dumps({"type": "event", "name": "doorbell-liveview-close", "payload": {"ok": _ok_close}}), flush=True)
+        sys.exit(0 if _ok_close else 1)
 
     if mode == "--trigger":
         logger.info("⚡ [TRIGGER] Activación manual solicitada desde la UI.")

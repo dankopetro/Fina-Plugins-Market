@@ -8,6 +8,11 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.30 — Salir de la vista en vivo vuelve al home (y el botón Colgar también)
+
+- Nuevo modo `--liveview-close`: si la actividad enfocada es la página del dispositivo (`TRCTSmartCameraPanelActivity`), sale con BACK y verifica que volvió al home. Lo invocan el intent de voz «cerrá la cámara del timbre» (core 3.6.21) y el propio `hang_up_doorbell()` cuando se cuelga desde la vista en vivo en vez de desde la llamada.
+- Antes, cerrar el panel de Fina dejaba la sesión de video abierta en Waydroid hasta que Tuya la cortaba sola.
+
 ## 🆕 v3.5.29 — La batería del timbre vuelve a leerse (credenciales en settings)
 
 - `doorbell_status.py` ahora cae a `apis.TUYA_ACCESS_ID/SECRET/REGION/DEVICE_ID` en `settings.json` cuando falta `tuya_config.json` (el archivo se había perdido y el widget quedaba en el 90 % de ejemplo para siempre). La suscripción IoT Core del proyecto quedó reactivada, así que la consulta de estado por nube vuelve a responder el DP `wireless_electricity` con el último valor reportado por el equipo.
