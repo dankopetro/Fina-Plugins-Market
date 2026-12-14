@@ -8,6 +8,10 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.32 — Detección por actividad robusta: foco real entre todos los displays
+
+- `focused_activity()` ahora parsea **todos** los `mCurrentFocus` del volcado y prefiere el de Tuya. Antes tomaba solo el primero, que a veces es `FallbackHome`: el monitor quedó ciego a una llamada real en pantalla (2026-12-14 11:12, timbre tocado sin detectar pese a actividad al frente y video en vivo).
+
 ## 🆕 v3.5.31 — Stream a resolución nativa (450×820 NI 1,5 Mbps, 15 fps q14)
 
 - El streamer capturaba a 320×576@500 kbps (optimización de latencia de febrero) y el panel lo estiraba a 450×720: borroso por upscale + macro-bloques. Ahora captura a la resolución nativa del display Waydroid y ffmpeg entrega MJPEG a 15 fps calidad 14. Vigilar CPU durante llamadas: si reaparece inestabilidad, el punto medio es 400×720@1 Mbps.

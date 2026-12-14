@@ -919,24 +919,40 @@ def screen_size() -> Tuple[int, int]:
     return (450, 820)
 
 
+def _parse_focused_activity(out: str) -> str:
+    """Extrae `paquete/Actividad` del foco entre TODOS los mCurrentFocus.
+
+    El volcado trae un mCurrentFocus por display/sección y el primero no
+    siempre es la app al frente (real 2026-12-13 11:12: FallbackHome primero,
+    la llamada de Tuya después -> el monitor quedó ciego a un timbre real).
+    Se prefiere cualquier match que contenga "tuya" (minúsculas).
+    """
+    matches: List[str] = re.findall(r"mCurrentFocus=Window\{([^}]*)\}", out)
+    parsed: List[str] = []
+    for inside in matches:
+        parts: List[str] = [p for p in inside.split() if "/" in p]
+        if parts:
+            parsed.append(parts[-1])
+    if not parsed:
+        fallback = re.findall(r"\b([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)\b", out)
+        return fallback[-1] if fallback else ""
+    for cand in parsed:
+        if "tuya" in cand.lower():
+            return cand
+    return parsed[0]
+
+
 def focused_activity() -> str:
     """Devuelve `paquete/Actividad` de la ventana con foco.
 
     OJO: `dumpsys window` imprime `mCurrentFocus=Window{2cd1d71 u0 pkg/Act}`;
     cortar por el primer espacio devolvía solo `Window{2cd1d71` y la detección
     por actividad nunca funcionaba (bug real detectado 2026-12-13).
+    Además hay varios mCurrentFocus (uno por display): se prefiere el de Tuya.
     """
     try:
         res = adb(["shell", "dumpsys", "window", "windows"], timeout=4)
-        out: str = res.stdout or ""
-        match = re.search(r"mCurrentFocus=Window\{([^}]*)\}", out)
-        if match:
-            parts: List[str] = [p for p in match.group(1).split() if "/" in p]
-            if parts:
-                return parts[-1]
-        # Respaldo: cualquier token con formato paquete/Actividad en la salida.
-        fallback = re.findall(r"\b([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)\b", out)
-        return fallback[-1] if fallback else ""
+        return _parse_focused_activity(res.stdout or "")
     except Exception:
         return ""
 
