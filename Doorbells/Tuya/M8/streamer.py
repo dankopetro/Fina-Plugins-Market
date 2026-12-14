@@ -74,18 +74,21 @@ def capture_worker() -> None:
         reap_device_screenrecord(target_adb)
         
         # ADB screenrecord a pipe
+        # Resolución nativa del display (450x820) @1.5Mbps, sin upscale en el
+        # panel. La bajada a 320x576/500k (feb) era por latencia/estabilidad
+        # del encoder; se mide CPU con la llamada en curso tras el cambio.
         cmd_adb: List[str] = [
             "adb", "-s", target_adb, "exec-out", "screenrecord",
-            "--output-format=h264", "--size", "320x576", "--bit-rate", "500000",
+            "--output-format=h264", "--size", "450x820", "--bit-rate", "1500000",
             "--time-limit", "180", "-"
         ]
         
         # FFMPEG a MJPEG
         cmd_ffmpeg: List[str] = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-f", "h264", "-r", "10", "-i", "pipe:0",
+            "-f", "h264", "-r", "15", "-i", "pipe:0",
             "-an", "-c:v", "mjpeg", "-f", "mpjpeg", 
-            "-r", "10", "-boundary_tag", "frame", "-q:v", "20", "pipe:1"
+            "-r", "15", "-boundary_tag", "frame", "-q:v", "14", "pipe:1"
         ]
 
         adb_p: Any = None 

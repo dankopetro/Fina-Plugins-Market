@@ -8,6 +8,10 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.31 — Stream a resolución nativa (450×820 NI 1,5 Mbps, 15 fps q14)
+
+- El streamer capturaba a 320×576@500 kbps (optimización de latencia de febrero) y el panel lo estiraba a 450×720: borroso por upscale + macro-bloques. Ahora captura a la resolución nativa del display Waydroid y ffmpeg entrega MJPEG a 15 fps calidad 14. Vigilar CPU durante llamadas: si reaparece inestabilidad, el punto medio es 400×720@1 Mbps.
+
 ## 🆕 v3.5.30 — Salir de la vista en vivo vuelve al home (y el botón Colgar también)
 
 - Nuevo modo `--liveview-close`: si la actividad enfocada es la página del dispositivo (`TRCTSmartCameraPanelActivity`), sale con BACK y verifica que volvió al home. Lo invocan el intent de voz «cerrá la cámara del timbre» (core 3.6.21) y el propio `hang_up_doorbell()` cuando se cuelga desde la vista en vivo en vez de desde la llamada.
