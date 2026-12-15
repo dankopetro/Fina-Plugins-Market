@@ -8,6 +8,11 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.36 — Si Tuya dice «límite máximo de vista previa (-23)», se corta sin reintentar
+
+- **Nuevo corte por cupo (visto en vivo 20:54):** tras varios intentos de vista en vivo en el día, Tuya respondió *«Se ha alcanzado el límite máximo de vista previa actual (-23)»* con botones Reintentar/Ayuda. Las **llamadas no se ven afectadas** (la de las 20:53 conectó y habló perfecto); el límite es solo para la vista previa de la página del dispositivo.
+- Ahora el bucle de confirmación detecta `límite máximo` / `vista previa` / `(-23)` en el dump y **sale ya** con la salida honesta (voz + cierre del panel), **sin re-tocar** el centro de video: re-tocar en ese estado solo abre otra sesión de preview contra el mismo límite.
+
 ## 🆕 v3.5.35 — La vista en vivo espera la negociación del canal cifrado (y avisa si el timbre se duerme)
 
 - **Bug corregido (visto en vivo 20:42):** tras colgar, Tuya muestra *«Está construyendo un canal cifrado…»* y el timbre se durmió a mitad de la negociación (*«El dispositivo está en reposo»*) dejando el spinner eterno. El chequeo «sin reposo» además **confirmaba en falso** durante la negociación (sin «en reposo» todavía) y el proceso terminaba sin avisar.

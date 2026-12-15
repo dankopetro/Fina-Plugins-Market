@@ -1131,6 +1131,7 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
     negotiating_since: Optional[float] = None
     retapped: bool = False
     device_asleep: bool = False
+    quota_hit: bool = False
     while time.time() < deadline:
         img = _screencap_img()
         if img is not None:
@@ -1160,6 +1161,13 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
                     logger.warning("[UI] El dispositivo entró en reposo durante la negociación de la vista en vivo.")
                     device_asleep = True
                     break
+                if "límite máximo" in low3 or "vista previa" in low3 or "(-23)" in low3:
+                    # Cupo/concurrencia de vista previa de Tuya (error -23):
+                    # re-tocar acá solo empeora (otra sesión de preview).
+                    # Cortar ya, con la salida honesta (real 20:54).
+                    logger.warning("[UI] Tuya alcanzó el límite de vista previa (-23); no se reintenta en este intento.")
+                    quota_hit = True
+                    break
                 if any(t in low3 for t in negotiating_texts):
                     now_n: float = time.time()
                     if negotiating_since is None:
@@ -1179,7 +1187,9 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
                     negotiating_since = None
         time.sleep(0.8)
 
-    if device_asleep:
+    if quota_hit:
+        logger.warning("[UI] Vista en vivo no disponible por límite de Tuya (-23). Las llamadas no se ven afectadas.")
+    elif device_asleep:
         logger.warning("[UI] La cámara del timbre se durmió antes de completar el canal de video.")
     else:
         logger.warning("[UI] La cámara del timbre no despertó (¿fuera de la ventana post-toque?).")
