@@ -1070,6 +1070,73 @@ def _liveview_fail_exit(fail_msg: str) -> bool:
     return False
 
 
+PREVIEW_BUDGET_DEFAULT: int = 10
+
+
+def _preview_state_path() -> str:
+    return os.path.join(os.path.expanduser("~"), ".config", "Fina", "doorbell_preview_state.json")
+
+
+def _load_preview_state() -> Dict[str, Any]:
+    """Contador diario de vistas previas con limite APRENDIDO.
+
+    El cupo diario de vista previa de Tuya (error -23) no es publico ni
+    visible en la consola de desarrollador (es de la cuenta de la app de
+    consumo): se aprende cuando se recibe el -23 y se persiste hasta el
+    dia siguiente. Sin dato, presupuesto asumido conservador de 10.
+    """
+    today: str = time.strftime("%Y-%m-%d")
+    st: Dict[str, Any] = {"date": today, "attempts": 0, "learned_limit": None}
+    try:
+        with open(_preview_state_path(), "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        if isinstance(saved, dict):
+            st["learned_limit"] = saved.get("learned_limit")
+            if saved.get("date") == today:
+                st["attempts"] = int(saved.get("attempts", 0) or 0)
+    except Exception:
+        pass
+    return st
+
+
+def _save_preview_state(st: Dict[str, Any]) -> None:
+    try:
+        with open(_preview_state_path(), "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+
+
+def _preview_budget(st: Dict[str, Any]) -> int:
+    learned = st.get("learned_limit")
+    return int(learned) if isinstance(learned, int) and learned > 0 else PREVIEW_BUDGET_DEFAULT
+
+
+def _emit_preview_state(st: Dict[str, Any]) -> None:
+    """Publica el estado del contador para el badge regresivo del panel."""
+    budget: int = _preview_budget(st)
+    payload: Dict[str, Any] = {
+        "attempts": int(st.get("attempts", 0)),
+        "budget": budget,
+        "remaining_est": max(budget - int(st.get("attempts", 0)), 0),
+        "learned_limit": st.get("learned_limit"),
+    }
+    try:
+        api_notify("command", {"name": "doorbell-preview-state", "payload": payload})
+    except Exception:
+        pass
+
+
+def _emit_preview_quota(st: Dict[str, Any]) -> None:
+    """Avisa al core (voz localizada del cupo) y refresca el badge."""
+    _emit_preview_state(st)
+    try:
+        api_notify("command", {"name": "doorbell-preview-quota", "payload": {}})
+        print(json.dumps({"type": "event", "name": "doorbell-preview-quota", "payload": {}}), flush=True)
+    except Exception:
+        pass
+
+
 def liveview_doorbell(fail_msg: str = "") -> bool:
     """Abre la vista en vivo del timbre desde el home (ventana post-toque).
 
@@ -1083,6 +1150,16 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
     if CALL_ACTIVITY_HINT.lower() in act.lower():
         logger.info("[UI] Ya hay una llamada al frente; la vista ya está en pantalla.")
         return True
+
+    # Gate por cupo aprendido: si hoy ya se alcanzo el limite real (detectado
+    # por un -23 previo), ni se intenta — ahorra cupo server-side y tiempo.
+    pst: Dict[str, Any] = _load_preview_state()
+    if isinstance(pst.get("learned_limit"), int) and int(pst.get("attempts", 0)) >= int(pst["learned_limit"]):
+        logger.warning(f"[UI] Limite de vista previa aprendido alcanzado ({pst.get('attempts')}/{pst['learned_limit']} hoy); no se intenta.")
+        _emit_preview_quota(pst)
+        return _liveview_fail_exit("")
+    if int(pst.get("attempts", 0)) >= PREVIEW_BUDGET_DEFAULT and pst.get("learned_limit") is None:
+        logger.warning("[UI] Presupuesto asumido de vistas previas alcanzado sin limite aprendido aun; se intenta igual para aprenderlo.")
 
     enter_selectors: Tuple[List[str], List[str], List[str]] = (
         ["com.tuya.smart:id/tv_enter_panel"],
@@ -1100,6 +1177,9 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
         logger.warning("[UI] No se encontró 'Ver el Dispositivo' en el home de Tuya.")
         return _liveview_fail_exit(fail_msg)
 
+    pst["attempts"] = int(pst.get("attempts", 0)) + 1
+    _save_preview_state(pst)
+    _emit_preview_state(pst)
     tap_node(node)
     logger.info("[UI] Abriendo página del dispositivo (Ver el Dispositivo)...")
     time.sleep(3.0)
@@ -1189,6 +1269,11 @@ def liveview_doorbell(fail_msg: str = "") -> bool:
 
     if quota_hit:
         logger.warning("[UI] Vista en vivo no disponible por límite de Tuya (-23). Las llamadas no se ven afectadas.")
+        # Aprender el limite real de hoy: los intentos hechos hasta el -23.
+        pst["learned_limit"] = int(pst.get("attempts", 0))
+        _save_preview_state(pst)
+        _emit_preview_quota(pst)
+        return _liveview_fail_exit("")
     elif device_asleep:
         logger.warning("[UI] La cámara del timbre se durmió antes de completar el canal de video.")
     else:

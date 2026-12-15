@@ -8,6 +8,11 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.37 — Contador regresivo del cupo diario de vistas en vivo, con límite aprendido del -23
+
+- **El número diario de Tuya no es público** (verificado: no está en la consola de desarrollador — es cuota de la app de consumo). Entonces el monitor lo **aprende**: persiste `~/.config/Fina/doorbell_preview_state.json` (fecha, intentos, límite aprendido). Sin dato, presupuesto asumido 10/día (display ~N, sin bloqueo duro); al recibir el **-23**, guarda `limite_aprendido = intentos de hoy` y de ahí en más **ni intenta** (evento `doorbell-preview-quota` → voz localizada + cierre del panel). Al día siguiente el contador resetea y el límite aprendido queda como presupuesto inicial.
+- Publica el estado (`doorbell-preview-state`) para el **badge regresivo** del panel: *«Vistas en vivo hoy: N · restantes est.: ~R»*.
+
 ## 🆕 v3.5.36 — Si Tuya dice «límite máximo de vista previa (-23)», se corta sin reintentar
 
 - **Nuevo corte por cupo (visto en vivo 20:54):** tras varios intentos de vista en vivo en el día, Tuya respondió *«Se ha alcanzado el límite máximo de vista previa actual (-23)»* con botones Reintentar/Ayuda. Las **llamadas no se ven afectadas** (la de las 20:53 conectó y habló perfecto); el límite es solo para la vista previa de la página del dispositivo.
