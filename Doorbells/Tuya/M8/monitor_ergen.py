@@ -1570,8 +1570,34 @@ def _anr_recovery_after_tap(reason: str) -> None:
         recover_from_anr(reason)
 
 
-def hang_up_doorbell() -> bool:
-    """Cuelga la llamada tocando el nodo 'Colgar' (con fallbacks)."""
+_HANGUP_NOTIFIED: bool = False
+
+
+def _notify_hangup_early() -> None:
+    """Avisa el colgado APENAS sale el tap de colgar (pregunta a los ~2 s).
+
+    Antes el aviso salía tras el chequeo ANR post-tap (sleep 0,8 + volcado
+    de ~4 s) + sleep 1 + cleanup: medido en vivo 6,5 s entre el tap y la
+    pregunta (2026-12-16 20:47:36,2 -> 20:47:42,7). Con el presupuesto de
+    vigilia del timbre (~95-100 s desde el toque) esos segundos cuentan.
+    El dedupe del core (10 s) cubre cualquier doble llegada; el flag
+    evita re-emitir desde el mismo flujo.
+    """
+    global _HANGUP_NOTIFIED
+    if _HANGUP_NOTIFIED:
+        return
+    _HANGUP_NOTIFIED = True
+    logger.info("📡 Notificando colgado a la interfaz (apenas sale el tap)...")
+    api_notify("command", {"name": "doorbell-hangup", "payload": {}})
+    print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
+
+
+def hang_up_doorbell(notify_early: bool = False) -> bool:
+    """Cuelga la llamada tocando el nodo 'Colgar' (con fallbacks).
+
+    Con notify_early, avisa a la UI apenas sale el tap (antes de los
+    chequeos ANR posteriores) para que la pregunta de cierre salga a ~2 s.
+    """
     ensure_screen_awake()
 
     # Vista en vivo (no llamada): salir de la página del dispositivo al home.
@@ -1597,6 +1623,8 @@ def hang_up_doorbell() -> bool:
         if fast_node:
             logger.info(f"[UI] Nodo 'Colgar' del último dump (id={fast_node['id'] or '—'}).")
             tap_node(fast_node)
+            if notify_early:
+                _notify_hangup_early()
             _anr_recovery_after_tap("tras colgar")
             return True
 
@@ -1610,6 +1638,8 @@ def hang_up_doorbell() -> bool:
             if node:
                 logger.info(f"[UI] Nodo 'Colgar' encontrado (id={node['id'] or '—'}).")
                 tap_node(node)
+                if notify_early:
+                    _notify_hangup_early()
                 _anr_recovery_after_tap("tras colgar")
                 return True
         if attempt < 2:
@@ -1633,6 +1663,8 @@ def hang_up_doorbell() -> bool:
             if node:
                 logger.info("[UI] Nodo 'Colgar' encontrado en el panel de notificaciones.")
                 tap_node(node)
+                if notify_early:
+                    _notify_hangup_early()
                 time.sleep(0.5)
                 collapse_notifications()
                 _anr_recovery_after_tap("tras colgar (notificación)")
@@ -1646,6 +1678,8 @@ def hang_up_doorbell() -> bool:
     #    barra porque ahí está el PTT (un tap ahí hablaría al visitante).
     logger.warning("[UI] Sin nodo 'Colgar'; tap de respaldo proporcional (0.09, 0.91).")
     tap_screen(0.09, 0.91)
+    if notify_early:
+        _notify_hangup_early()
     _anr_recovery_after_tap("tras colgar (respaldo)")
     return False
 
@@ -1690,6 +1724,8 @@ def cleanup_tuya() -> None:
 
 def ring_answer_flow() -> None:
     """Flujo completo por nodos: atender → esperar conexión → PTT + voz → colgar."""
+    global _HANGUP_NOTIFIED
+    _HANGUP_NOTIFIED = False
     answered: bool = answer_doorbell()
     if not answered:
         logger.error("❌ No se pudo atender: el botón nunca se habilitó.")
@@ -1711,10 +1747,11 @@ def ring_answer_flow() -> None:
         # usuario creyó que el stream de Fina estaba roto).
         api_notify("command", {"name": "doorbell-connection-failed", "payload": {}})
         print(json.dumps({"type": "event", "name": "doorbell-connection-failed", "payload": {}}), flush=True)
-        hang_up_doorbell()
+        hang_up_doorbell(notify_early=True)
         cleanup_tuya()
-        api_notify("command", {"name": "doorbell-hangup", "payload": {}})
-        print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
+        if not _HANGUP_NOTIFIED:
+            api_notify("command", {"name": "doorbell-hangup", "payload": {}})
+            print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
         return
 
     logger.info("📞 Llamada conectada. Buscando el intercomunicador (PTT)...")
@@ -1792,7 +1829,7 @@ def ring_answer_flow() -> None:
     time.sleep(3)
 
     logger.info("🔴 Finalizando llamada...")
-    hang_up_doorbell()
+    hang_up_doorbell(notify_early=True)
 
     logger.info("🧹 Cerrando llamada y dejando Tuya en primer plano...")
     time.sleep(1)
@@ -1801,8 +1838,9 @@ def ring_answer_flow() -> None:
         logger.warning("⚠️ La pantalla de llamada sigue visible tras colgar; se ignora hasta que cierre.")
 
     logger.info("📡 Notificando colgado a la interfaz...")
-    api_notify("command", {"name": "doorbell-hangup", "payload": {}})
-    print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
+    if not _HANGUP_NOTIFIED:
+        api_notify("command", {"name": "doorbell-hangup", "payload": {}})
+        print(json.dumps({"type": "event", "name": "doorbell-hangup", "payload": {}}), flush=True)
     logger.info("✅ Ciclo de timbre completado exitosamente.")
 
 

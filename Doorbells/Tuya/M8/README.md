@@ -8,6 +8,11 @@ Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videop
 *   **Visualización Rápida (Stream)**: el panel de Fina muestra la cámara del timbre (`:8555`) mientras Weston corre en modo **headless** (sin ventana), de modo que el video nunca se congela.
 *   **Finalizar Visitas**: Fina corta tocando el nodo **“Colgar”**. También podés decir `"Cuelga el timbre"`.
 
+## 🆕 v3.5.38 — La pregunta de cierre sale a los ~2 s del colgado (aviso apenas sale el tap)
+
+- **Bug corregido (visto en vivo 2026-12-16 20:47):** entre el tap de colgar y la pregunta «¿Cierro la ventana del timbre?» pasaban **6,5 s** (chequeo ANR post-tap + sleep + cleanup en serie antes de notificar). Ahora `hang_up_doorbell(notify_early=True)` emite `doorbell-hangup` **apenas sale el tap** en todos sus caminos (nodo rápido, nodo encontrado, notificación, respaldo), antes del chequeo ANR; flag `_HANGUP_NOTIFIED` evita el doble aviso al final del flujo. La pregunta por voz sale a los ~2 s (tap + síntesis).
+- El `--hangup` manual conserva el comportamiento anterior (sin aviso temprano).
+
 ## 🆕 v3.5.37 — Contador regresivo del cupo diario de vistas en vivo, con límite aprendido del -23
 
 - **El número diario de Tuya no es público** (verificado: no está en la consola de desarrollador — es cuota de la app de consumo). Entonces el monitor lo **aprende**: persiste `~/.config/Fina/doorbell_preview_state.json` (fecha, intentos, límite aprendido). Sin dato, presupuesto asumido 10/día (display ~N, sin bloqueo duro); al recibir el **-23**, guarda `limite_aprendido = intentos de hoy` y de ahí en más **ni intenta** (evento `doorbell-preview-quota` → voz localizada + cierre del panel). Al día siguiente el contador resetea y el límite aprendido queda como presupuesto inicial.
