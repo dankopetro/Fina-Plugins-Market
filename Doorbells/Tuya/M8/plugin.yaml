@@ -1,5 +1,5 @@
 name: "Doorbell"
-version: "3.6.0"
+version: "3.6.1"
 description: "Timbre Inteligente V3 (FFmpeg Puro) con runtime propio (ADB físico / Waydroid)"
 main: "doorbell_status.py"
 scripts:
@@ -22,6 +22,7 @@ doorbell:
   status_script: "setup_runtime.py"
   setup_script: "setup_runtime.py"
   hangup_script: "hangup_doorbell.py"
+  liveview_script: "monitor_ergen.py"
   monitor_script: "monitor_ergen.py"
 enabled: true
 priority: 50

@@ -2,6 +2,12 @@
 
 Este plugin dota a tu asistente Fina (Seinen y Ergen) de la capacidad de responder a videoporteros y timbres fabricados bajo la plataforma **Tuya Smart / Smart Life** (como el Timbre de videovigilancia Tuya M8).
 
+## 🆕 v3.6.1 — Voz audible del timbre en Fina Seinen
+
+- **Bug corregido (prueba física en Seinen):** el monitor sintetizaba el saludo pero no encontraba piper ni el modelo en la instalación de Seinen (`/usr/lib/Fina Seinen/binaries/piper-x86_64-unknown-linux-gnu` y `~/.config/Fina/voice_models` con `XDG_CONFIG_HOME`), así que el timbre quedaba mudo.
+- `_find_piper()` ahora busca también las rutas de Seinen (`.deb`/`AppImage`, `src-tauri/binaries`) y el módulo `piper`/`piper1-gpl`; `_find_voice_model()` respeta `get_config_dir()`/`XDG_CONFIG_HOME` y `VOICE_MODELS_PATH`, y prefiere `es_MX-ald-medium`, `es_AR-daniela-high`, etc.
+- `synthesize_doorbell_voice()` usa la CLI correcta según runtime (`python -m piper --length-scale --output-file` para el módulo; `--length_scale --espeak-data --output_file` para el binario) y localiza `libpiper_phonemize`/`espeak-ng-data` tanto en Seinen como en Ergen. Ergen conserva el mismo comportamiento de siempre.
+
 ## 🆕 v3.6.0 — Runtime propio del plugin (ADB físico / Waydroid) y compatibilidad Seinen
 
 - El plugin detecta su runtime en orden: **Android físico por ADB con la app Tuya** → **Waydroid activo con la app** → **Waydroid instalado sin sesión/app** → nada.

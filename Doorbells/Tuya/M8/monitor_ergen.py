@@ -597,11 +597,29 @@ def speak_local(text: str) -> None:
     print(f"(LOG) {text}")
 
 
+def _piper_module_available() -> bool:
+    """True si piper1-gpl está instalado como módulo en este Python."""
+    try:
+        import importlib.util
+        return importlib.util.find_spec("piper") is not None
+    except Exception:
+        return False
+
+
 def _find_piper() -> Optional[str]:
     """Localiza el binario de Piper (mismas rutas que usa utils.py)."""
     candidates: List[str] = [
         shutil.which("piper") or "",
         shutil.which("piper-x86_64-unknown-linux-gnu") or "",
+        # Fina Seinen (.deb/.AppImage instala bajo /usr/lib/Fina Seinen)
+        "/usr/lib/Fina Seinen/binaries/piper-x86_64-unknown-linux-gnu",
+        "/usr/lib/Fina Seinen/binaries/piper",
+        "/usr/lib/Fina Seinen/_up_/binaries/piper-x86_64-unknown-linux-gnu",
+        "/usr/lib/Fina Seinen/_up_/binaries/piper",
+        "/usr/lib/fina-seinen/binaries/piper-x86_64-unknown-linux-gnu",
+        "/usr/lib/fina-seinen/binaries/piper",
+        "/usr/lib/fina-seinen/_up_/binaries/piper-x86_64-unknown-linux-gnu",
+        # Fina Ergen
         "/usr/lib/fina-ergen/binaries/piper-x86_64-unknown-linux-gnu",
         "/usr/lib/fina-ergen/binaries/piper",
         "/usr/lib/fina-ergen/_up_/binaries/piper-x86_64-unknown-linux-gnu",
@@ -615,6 +633,7 @@ def _find_piper() -> Optional[str]:
         candidates += [
             os.path.join(root, "binaries", "piper-x86_64-unknown-linux-gnu"),
             os.path.join(root, "binaries", "piper", "piper"),
+            os.path.join(root, "src-tauri", "binaries", "piper-x86_64-unknown-linux-gnu"),
             os.path.join(root, "piper-x86_64-unknown-linux-gnu"),
             os.path.join(root, "piper"),
         ]
@@ -624,20 +643,96 @@ def _find_piper() -> Optional[str]:
     return None
 
 
+def _voice_model_dirs() -> List[Path]:
+    """Carpetas de modelos de voz de la instalación activa (respeta XDG)."""
+    dirs: List[Path] = [Path(get_config_dir()) / "voice_models"]
+    custom: str = get_setting("VOICE_MODELS_PATH", "")
+    if custom:
+        custom_path: Path = Path(custom).expanduser()
+        if custom_path.suffix.lower() == ".onnx" and custom_path.parent.is_dir():
+            dirs.insert(0, custom_path.parent)
+        elif custom_path.is_dir():
+            dirs.insert(0, custom_path)
+    out: List[Path] = []
+    seen: set[str] = set()
+    for d in dirs:
+        key: str = str(d)
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def _find_voice_models() -> List[str]:
+    """Modelos de voz disponibles para el timbre, en orden de preferencia.
+
+    Respeta la voz elegida en settings.json y evita depender de rutas fijas
+    de Ergen: en Seinen la configuración puede vivir bajo XDG_CONFIG_HOME.
+    """
+    dirs: List[Path] = _voice_model_dirs()
+    models: List[str] = []
+    seen: set[str] = set()
+
+    def add(cand: Optional[Path]) -> None:
+        if cand is None or not cand.is_file():
+            return
+        key: str = str(cand)
+        if key not in seen:
+            seen.add(key)
+            models.append(key)
+
+    selected: str = get_setting("VOICE_MODEL", "")
+    if selected:
+        sel_path: Path = Path(selected).expanduser()
+        if sel_path.is_file() and sel_path.suffix.lower() == ".onnx":
+            add(sel_path)
+        else:
+            for d in dirs:
+                add(d / os.path.basename(selected))
+                if not os.path.basename(selected).endswith(".onnx"):
+                    add(d / f"{os.path.basename(selected)}.onnx")
+
+    # Preferidas compatibles con ambos Piper (voz elegida por Seinen primero).
+    preferred: Tuple[str, ...] = (
+        "es_MX-ald-medium.onnx", "es_AR-daniela-high.onnx",
+        "es_MX-claude-high.onnx", "es_MX-laura-high.onnx",
+        "es_MX-ald-low.onnx", "miro_es-ES.onnx",
+    )
+    for d in dirs:
+        for name in preferred:
+            add(d / name)
+        for pattern in ("es_*-high.onnx", "es_*-medium.onnx", "es_*.onnx", "*.onnx"):
+            for hit in sorted(d.glob(pattern)):
+                add(hit)
+    return models
+
+
 def _find_voice_model() -> Optional[str]:
-    """Modelo de voz en español ya descargado (el mismo que terminó usando utils)."""
-    vm_dir: Path = Path.home() / ".config" / "Fina" / "voice_models"
-    if not vm_dir.is_dir():
-        return None
-    for preferred in ("es_AR-daniela-high.onnx", "es_MX-ald-medium.onnx"):
-        cand: Path = vm_dir / preferred
-        if cand.is_file():
-            return str(cand)
-    for pattern in ("es_*-high.onnx", "es_*-medium.onnx", "es_*.onnx", "*.onnx"):
-        hits: List[Path] = sorted(vm_dir.glob(pattern))
-        if hits:
-            return str(hits[0])
-    return None
+    """Primer modelo de voz disponible (compatibilidad con pruebas)."""
+    models: List[str] = _find_voice_models()
+    return models[0] if models else None
+
+
+def _piper_libs_dir(piper: Optional[str]) -> str:
+    """Directorio con las .so y espeak-ng-data bundleados de Piper."""
+    candidates: List[str] = [
+        "/usr/lib/Fina Seinen/binaries/piper",
+        "/usr/lib/fina-seinen/binaries/piper",
+        "/usr/lib/Fina Seinen/_up_/binaries/piper",
+        "/usr/lib/fina-seinen/_up_/binaries/piper",
+        "/usr/lib/fina-ergen/binaries/piper",
+    ]
+    if piper:
+        piper_dir: str = os.path.dirname(piper)
+        candidates += [os.path.join(piper_dir, "piper"), piper_dir]
+    for libs in candidates:
+        if not libs:
+            continue
+        if (os.path.isfile(os.path.join(libs, "libpiper_phonemize.so.1"))
+                or os.path.isfile(os.path.join(libs, "libpiper_phonemize.so"))
+                or os.path.isdir(os.path.join(libs, "espeak-ng-data"))):
+            return libs
+    return ""
 
 
 def synthesize_doorbell_voice(text: str) -> Optional[str]:
@@ -647,42 +742,63 @@ def synthesize_doorbell_voice(text: str) -> Optional[str]:
     importar, y el PTT se soltaba antes de que Fina empezara a hablar. Además
     utils reproduce con `aplay`, que ignora el sink virtual. Acá se sintetiza
     ANTES de presionar el PTT y se reproduce bloqueante al sink FinaVoice.
+
+    Soporta piper1-gpl como módulo Python y el binario bundleado (Seinen/Ergen).
     """
-    piper: Optional[str] = _find_piper()
-    model: Optional[str] = _find_voice_model()
-    if not piper or not model:
-        logger.warning(f"[UI] Piper no disponible para sintetizar (piper={piper}, modelo={model}).")
+    use_module: bool = _piper_module_available()
+    piper: Optional[str] = None if use_module else _find_piper()
+    models: List[str] = _find_voice_models()
+    if not models or (not use_module and not piper):
+        logger.warning(
+            f"[UI] Piper no disponible para sintetizar (module={use_module}, piper={piper}, modelos={len(models)})."
+        )
         return None
     wav_path: str = f"/tmp/fina_doorbell_voice_{os.getpid()}.wav"
-    try:
-        started: float = time.time()
-        # El binario piper de la app necesita sus libs (libpiper_phonemize) y
-        # los datos de espeak-ng-data bundleados, igual que hace utils.py.
-        env: Dict[str, str] = dict(os.environ)
-        piper_dir: str = os.path.dirname(piper)
-        libs_dir: str = ""
-        for libs in ("/usr/lib/fina-ergen/binaries/piper", os.path.join(piper_dir, "piper"), piper_dir):
-            if os.path.isfile(os.path.join(libs, "libpiper_phonemize.so.1")):
-                libs_dir = libs
-                break
-        cmd: List[str] = [piper, "--model", model, "--length_scale", "1.3"]
-        if libs_dir:
-            env["LD_LIBRARY_PATH"] = libs_dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
-            espeak_data: str = os.path.join(libs_dir, "espeak-ng-data")
-            if os.path.isdir(espeak_data):
-                env["ESPEAK_DATA_PATH"] = espeak_data
-                cmd += ["--espeak-data", espeak_data]
-        cmd += ["--output_file", wav_path]
-        res = subprocess.run(
-            cmd,
-            input=text, capture_output=True, text=True, timeout=20, env=env,
-        )
-        if res.returncode == 0 and os.path.isfile(wav_path) and os.path.getsize(wav_path) > 0:
-            logger.info(f"[UI] Voz sintetizada en {time.time() - started:.1f}s ({os.path.getsize(wav_path)} bytes).")
-            return wav_path
-        logger.warning(f"[UI] Piper falló (rc={res.returncode}): {(res.stderr or '')[:200]}")
-    except Exception as e:
-        logger.warning(f"[UI] Error sintetizando voz: {e}")
+    libs_dir: str = _piper_libs_dir(piper)
+    env: Dict[str, str] = dict(os.environ)
+    if libs_dir:
+        env["LD_LIBRARY_PATH"] = libs_dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        espeak_data: str = os.path.join(libs_dir, "espeak-ng-data")
+        if os.path.isdir(espeak_data):
+            env["ESPEAK_DATA_PATH"] = espeak_data
+    else:
+        espeak_data = ""
+    for model in models:
+        try:
+            started: float = time.time()
+            try:
+                os.remove(wav_path)
+            except Exception:
+                pass
+            if use_module:
+                # piper1-gpl: CLI distinta (guiones medios, sin --espeak-data).
+                cmd: List[str] = [
+                    sys.executable, "-m", "piper",
+                    "--model", model, "--length-scale", "1.3",
+                    "--output-file", wav_path,
+                ]
+            else:
+                cmd = [str(piper), "--model", model, "--length_scale", "1.3"]
+                if espeak_data and os.path.isdir(espeak_data):
+                    cmd += ["--espeak-data", espeak_data]
+                cmd += ["--output_file", wav_path]
+            res = subprocess.run(
+                cmd,
+                input=(text.replace("\n", " ") + "\n"),
+                capture_output=True, text=True, timeout=25, env=env,
+            )
+            if res.returncode == 0 and os.path.isfile(wav_path) and os.path.getsize(wav_path) > 0:
+                logger.info(
+                    f"[UI] Voz sintetizada en {time.time() - started:.1f}s "
+                    f"({os.path.getsize(wav_path)} bytes, modelo={os.path.basename(model)})."
+                )
+                return wav_path
+            logger.warning(
+                f"[UI] Piper falló con {os.path.basename(model)} (rc={res.returncode}): "
+                f"{(res.stderr or '')[:200]}"
+            )
+        except Exception as e:
+            logger.warning(f"[UI] Error sintetizando voz con {os.path.basename(model)}: {e}")
     return None
 
 
