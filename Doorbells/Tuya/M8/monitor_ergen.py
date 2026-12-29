@@ -619,10 +619,14 @@ def _find_piper() -> Optional[str]:
         "/usr/lib/fina-seinen/binaries/piper-x86_64-unknown-linux-gnu",
         "/usr/lib/fina-seinen/binaries/piper",
         "/usr/lib/fina-seinen/_up_/binaries/piper-x86_64-unknown-linux-gnu",
-        # Fina Ergen
+        # Fina Ergen (instalación lowercase y .deb "Fina-Ergen Lite")
         "/usr/lib/fina-ergen/binaries/piper-x86_64-unknown-linux-gnu",
         "/usr/lib/fina-ergen/binaries/piper",
         "/usr/lib/fina-ergen/_up_/binaries/piper-x86_64-unknown-linux-gnu",
+        "/usr/lib/Fina-Ergen Lite/binaries/piper-x86_64-unknown-linux-gnu",
+        "/usr/lib/Fina-Ergen Lite/binaries/piper",
+        "/usr/lib/Fina-Ergen Lite/_up_/binaries/piper-x86_64-unknown-linux-gnu",
+        "/usr/lib/Fina-Ergen Lite/_up_/binaries/piper",
         "/usr/bin/piper-x86_64-unknown-linux-gnu",
         "/usr/bin/piper",
         "/usr/local/bin/piper",
@@ -721,6 +725,10 @@ def _piper_libs_dir(piper: Optional[str]) -> str:
         "/usr/lib/Fina Seinen/_up_/binaries/piper",
         "/usr/lib/fina-seinen/_up_/binaries/piper",
         "/usr/lib/fina-ergen/binaries/piper",
+        "/usr/lib/Fina-Ergen Lite/binaries/piper",
+        "/usr/lib/Fina-Ergen Lite/binaries",
+        "/usr/lib/Fina-Ergen Lite/_up_/binaries/piper",
+        "/usr/lib/Fina-Ergen Lite/_up_/binaries",
     ]
     if piper:
         piper_dir: str = os.path.dirname(piper)
