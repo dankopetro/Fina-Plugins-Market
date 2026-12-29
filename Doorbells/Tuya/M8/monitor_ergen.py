@@ -15,6 +15,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional, Any, List, Dict, Tuple
 
+# Runtime del timbre con app (ADB físico / Waydroid). La importación no tiene
+# efectos secundarios: la detección se hace recién al iniciar cada modo.
+_PLUGIN_DIR: str = os.path.dirname(os.path.abspath(__file__))
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
+try:
+    import waydroid_runtime as _runtime
+except Exception:
+    _runtime = None  # type: ignore
+
 # Configuración Base
 CHECK_INTERVAL: float = 1.5
 VIRTUAL_SINK_NAME: str = "FinaVoice"
@@ -125,8 +135,22 @@ logger = logging.getLogger("DoorbellMonitor")
 WAYDROID_ADB_DEFAULT: str = "192.168.240.112:5555" # Placeholder
 
 def get_waydroid_ip() -> str:
-    """Detecta dinámicamente la IP de Waydroid para universalidad"""
+    """Detecta el target ADB del runtime (Android físico o Waydroid)."""
     global WAYDROID_ADB_DEFAULT
+    if _runtime is not None:
+        try:
+            rt_info: Dict[str, Any] = _runtime.detect_runtime()
+            target: str = str(rt_info.get("adb_target") or "")
+            if rt_info.get("state") == "ready" and target:
+                WAYDROID_ADB_DEFAULT = target
+                logger.info(f"✨ Runtime detectado ({rt_info.get('kind')}): {target}")
+                return target
+            if rt_info.get("kind") == "waydroid" and rt_info.get("ip"):
+                ip_rt: str = str(rt_info.get("ip"))
+                WAYDROID_ADB_DEFAULT = f"{ip_rt}:5555"
+                return WAYDROID_ADB_DEFAULT
+        except Exception:
+            pass
     try:
         # 1. Intentar por comando oficial
         res = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=2)
@@ -152,6 +176,28 @@ def get_waydroid_ip() -> str:
     except Exception: pass
     logger.warning(f"⚠️ No se pudo detectar IP dinámica. Usando {WAYDROID_ADB_DEFAULT}")
     return WAYDROID_ADB_DEFAULT
+
+
+def runtime_available_or_allowed() -> bool:
+    """True si hay runtime listo o si el flavor permite el arranque legado.
+
+    En Fina Seinen (sin Waydroid ni ADB con app) el monitor sale limpio en vez
+    de intentar instalar/reiniciar Android. En Fina Ergen se conserva el
+    comportamiento histórico de auto-arranque.
+    """
+    if _runtime is None:
+        return True
+    try:
+        rt_info: Dict[str, Any] = _runtime.detect_runtime(force=True)
+        if rt_info.get("state") == "ready":
+            return True
+        if _runtime.allow_waydroid_autostart():
+            return True
+        logger.warning(f"⚠️ Timbre con app sin runtime disponible: {rt_info.get('detail', '')}")
+        return False
+    except Exception as e:
+        logger.warning(f"⚠️ No se pudo detectar el runtime del timbre: {e}")
+        return False
 
 def get_config_dir() -> str:
     """Obtiene el directorio de configuración de Fina siguiendo estándares XDG"""
@@ -1920,7 +1966,44 @@ def ui_probe() -> None:
 
 
 def ensure_infrastructure() -> bool:
-    """Asegura que Waydroid y Weston estén operativos de forma robusta"""
+    """Asegura el runtime (ADB físico o Waydroid+Weston) de forma robusta."""
+    global WAYDROID_ADB_DEFAULT
+    rt_info: Dict[str, Any] = {}
+    if _runtime is not None:
+        try:
+            rt_info = _runtime.detect_runtime(force=True)
+        except Exception:
+            rt_info = {}
+
+    # 1. Android físico por ADB: no requiere Weston ni Waydroid.
+    if rt_info.get("state") == "ready" and rt_info.get("kind") == "adb_device":
+        target: str = str(rt_info.get("adb_target") or "")
+        if target:
+            WAYDROID_ADB_DEFAULT = target
+        if not (adb_device_ready(WAYDROID_ADB_DEFAULT) or reconnect_adb(WAYDROID_ADB_DEFAULT)):
+            logger.error("❌ Dispositivo Android físico no responde por ADB.")
+            return False
+        ensure_screen_awake()
+        ensure_tuya_running()
+        logger.info("✅ Runtime físico (ADB) activo. Sin Weston/Waydroid.")
+        return True
+
+    # 2. Waydroid ya activo y con app: reutilizar sin reiniciar nada.
+    if rt_info.get("state") == "ready" and rt_info.get("kind") == "waydroid":
+        target_w: str = str(rt_info.get("adb_target") or "")
+        if target_w:
+            WAYDROID_ADB_DEFAULT = target_w
+        if adb_device_ready(WAYDROID_ADB_DEFAULT) or reconnect_adb(WAYDROID_ADB_DEFAULT):
+            ensure_screen_awake()
+            ensure_tuya_running()
+            logger.info("✅ Waydroid ya activo con app Tuya. Reutilizando sin reinicios.")
+            return True
+
+    # 3. Sin runtime listo: en Seinen no se inicia Waydroid automáticamente.
+    if _runtime is not None and not _runtime.allow_waydroid_autostart() and rt_info.get("state") != "ready":
+        logger.warning("⚠️ Runtime no disponible y auto-arranque deshabilitado en este flavor.")
+        return False
+
     get_waydroid_ip() # Refrescamos IP por si cambió o se activó tarde
     try:
         # 1. Chequeo de proceso vivo
@@ -2202,12 +2285,16 @@ def streamer_process_alive() -> bool:
 def monitor_loop() -> None:
     """Bucle principal de monitoreo reactivo"""
     logger.info("🚀 [AUTO-START] Iniciando vigilancia del Timbre M8...")
-    
+
+    if not runtime_available_or_allowed():
+        logger.info("⏹ Monitor del timbre sin runtime (ADB físico o Waydroid). Saliendo limpio.")
+        return
+
     logger.info("⏳ Esperando estabilización de sistema (5s)...")
     time.sleep(5)
 
     # 1. Asegurar Infraestructura DE INMEDIATO
-    logger.info("🏗️ Verificando sistema Android (Weston+Waydroid)...")
+    logger.info("🏗️ Verificando runtime del timbre (ADB físico / Waydroid)...")
     if not ensure_infrastructure():
         logger.error("❌ No se pudo inicializar la infraestructura básica.")
         # No salimos, reintentaremos en el loop si es necesario
@@ -2388,6 +2475,13 @@ def monitor_loop() -> None:
 if __name__ == "__main__":
     import sys
     mode: str = sys.argv[1] if len(sys.argv) > 1 else ""
+
+    if mode in ("--ui-probe", "--hangup", "--liveview", "--liveview-close", "--trigger"):
+        if not runtime_available_or_allowed():
+            if mode == "--liveview":
+                print(json.dumps({"type": "event", "name": "doorbell-liveview", "payload": {"ok": False, "detail": "runtime no disponible"}}), flush=True)
+            logger.info("⏹ Modo del timbre sin runtime disponible. Saliendo limpio.")
+            sys.exit(0)
 
     if mode == "--ui-probe":
         ui_probe()

@@ -1,6 +1,15 @@
 # 🔔 Plugin Tuya Doorbell Sniper (Timbre Inteligente M8)
 
-Este plugin dota a tu asistente Fina Ergen de la capacidad de responder a videoporteros y timbres fabricados bajo la plataforma **Tuya Smart / Smart Life** (como el Timbre de videovigilancia Tuya M8).
+Este plugin dota a tu asistente Fina (Seinen y Ergen) de la capacidad de responder a videoporteros y timbres fabricados bajo la plataforma **Tuya Smart / Smart Life** (como el Timbre de videovigilancia Tuya M8).
+
+## 🆕 v3.6.0 — Runtime propio del plugin (ADB físico / Waydroid) y compatibilidad Seinen
+
+- El plugin detecta su runtime en orden: **Android físico por ADB con la app Tuya** → **Waydroid activo con la app** → **Waydroid instalado sin sesión/app** → nada.
+- Incluye su propio `scripts/start_hidden_system.sh` + `weston.ini`, `waydroid_runtime.py` y `setup_runtime.py`:
+  - `setup_runtime.py --status` devuelve JSON con el estado del runtime (sin tocar nada). Lo consulta el panel de Timbres de Seinen.
+  - `setup_runtime.py --setup` es idempotente y solo actúa con consentimiento explícito: inicia Waydroid si ya está instalado y detenido; nunca instala paquetes con `sudo` ni descarga apps. Si falta Waydroid o la app Tuya, explica qué hacer y devuelve código de error.
+- **Cero efectos secundarios al importar o iniciar**: en Fina Seinen (`FINA_FLAVOR=seinen`) el monitor/streamer salen limpios si no hay runtime o si Waydroid está detenido; no instalan, inician ni reinician Waydroid. En Fina Ergen se conserva el auto-arranque histórico y todos los scripts/argumentos existentes (`monitor_ergen.py`, `hangup_doorbell.py`, `doorbell_status.py`, `streamer.py`, `--trigger`, `--hangup`, `--liveview`, etc.).
+- `plugin.yaml` agrega claves `runtime`, `setup_script`, `discovery` (OUIs Tuya `34:5B:BB`, `18:69:D8`, `10:D5:61`) y el bloque `doorbell` con hooks (`status_script`, `hangup_script`) que los loaders de Ergen ignoran sin problema. El core liviano de Seinen usa `discovery` para sugerir este plugin en el panel de Timbres.
 
 ## 🚀 Funcionalidades Incluidas
 *   **Alerta en Tiempo Real**: Si tocan el timbre físico, Fina interrumpirá su proceso para avisarte: `"Alguien está en la puerta"`.

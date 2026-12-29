@@ -12,15 +12,34 @@ from typing import Optional, Any, List, Dict, Tuple, cast
 HTTP_PORT: int = 8555
 WAYDROID_ADB_DEFAULT: str = "192.168.240.112:5555"
 
+_HERE: str = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+try:
+    import waydroid_runtime as _runtime
+except Exception:
+    _runtime = None  # type: ignore
+
+
 def get_waydroid_ip() -> str:
-    """Intenta detectar la IP de Waydroid dinámicamente"""
+    """Detecta el target ADB del runtime (Android físico o Waydroid)."""
+    global WAYDROID_ADB_DEFAULT
+    if _runtime is not None:
+        try:
+            target: str = _runtime.resolve_adb_target()
+            if target:
+                WAYDROID_ADB_DEFAULT = target
+                return target
+        except Exception:
+            pass
     try:
         # Usamos check_output para capturar salida de forma segura
         status_out: str = subprocess.check_output(["waydroid", "status"], text=True, timeout=5) # type: ignore
         # Regex corregida para detectar IPs de 4 segmentos en redes privadas
         ip_match = re.search(r"IP address:\s+((?:192\.168|172\.[1-3][0-9])\.\d+\.\d+|10\.\d+\.\d+\.\d+)", status_out)
         if ip_match:
-            return f"{ip_match.group(1)}:5555"
+            WAYDROID_ADB_DEFAULT = f"{ip_match.group(1)}:5555"
+            return WAYDROID_ADB_DEFAULT
     except Exception:
         pass
     return WAYDROID_ADB_DEFAULT
@@ -217,6 +236,14 @@ class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 def main() -> None:
     """Arranque del servidor de video"""
+    if _runtime is not None:
+        try:
+            rt = _runtime.detect_runtime(force=True)
+            if rt.get("state") != "ready" and not _runtime.allow_waydroid_autostart():
+                print(f"⏹ Streamer sin runtime de timbre disponible: {rt.get('detail', '')}", flush=True)
+                return
+        except Exception:
+            pass
     # Instancia única por flock (sin matar procesos ajenos con fuser,
     # que dejaba procesos exec-out/screenrecord huerfanos en el dispositivo).
     try:

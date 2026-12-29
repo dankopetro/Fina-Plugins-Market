@@ -15,6 +15,14 @@ import sys
 import time
 from typing import Any, Dict, Optional
 
+_HERE: str = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+try:
+    import waydroid_runtime as _runtime
+except Exception:
+    _runtime = None  # type: ignore
+
 # Configuración Ergen
 UDP_IP: str = "127.0.0.1"
 UDP_PORT: int = 5555
@@ -26,7 +34,14 @@ BTN_HANGUP_Y: int = 760
 
 
 def find_waydroid_ip() -> str:
-    """Busca dinámicamente la IP asignada a Waydroid."""
+    """Busca el target ADB del runtime (Android físico o Waydroid)."""
+    if _runtime is not None:
+        try:
+            target: str = _runtime.resolve_adb_target()
+            if target:
+                return target
+        except Exception:
+            pass
     try:
         status_out: str = subprocess.check_output(["waydroid", "status"], text=True, timeout=5)  # type: ignore
         ip_match = re.search(r"IP(?: address)?:\s+((?:\d+\.){3}\d+)", status_out)
