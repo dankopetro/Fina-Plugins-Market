@@ -87,6 +87,57 @@ def load_tvs_config() -> List[Dict[str, Any]]:
                 pass
     return []
 
+def wake_deco_cec() -> bool:
+    """Respaldo HDMI-CEC: si la TV no despertó por ADB/WoL (apagado profundo),
+    enciende el deco conectado por HDMI. El firmware TCL despierta con el
+    tráfico CEC del deco (verificado: deco power_on -> TV ~8-17 s después)."""
+    try:
+        config_dir = get_config_dir()
+        plugins_dir = os.path.join(config_dir, "plugins", "Decos")
+        deco_on = None
+        if os.path.isdir(plugins_dir):
+            for root, _dirs, files in os.walk(plugins_dir):
+                if "deco_on.py" in files:
+                    deco_on = os.path.join(root, "deco_on.py")
+                    break
+        if not deco_on:
+            print("⚠️ Respaldo CEC: no hay plugin de deco instalado.")
+            return False
+
+        deco_ip = None
+        try:
+            with open(os.path.join(config_dir, "settings.json"), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            apis = data.get("apis", {})
+            deco_ip = apis.get("DECO_IP")
+            if not deco_ip:
+                for tv in data.get("tvs", []) or []:
+                    if not tv.get("enabled", True):
+                        continue
+                    name = str(tv.get("name", "")).lower()
+                    room = str(tv.get("room", "")).lower()
+                    typ = str(tv.get("type", "")).lower()
+                    if typ == "sei800tc1" or "deco" in room or "telecentro" in name:
+                        deco_ip = tv.get("ip")
+                        break
+        except Exception:
+            pass
+
+        if not deco_ip:
+            print("⚠️ Respaldo CEC: no se encontró IP del deco en settings.json.")
+            return False
+
+        args = [sys.executable, deco_on]
+        if isinstance(deco_ip, str) and deco_ip:
+            args += ["--ip", deco_ip]
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"🔌 Respaldo HDMI-CEC: encendiendo deco ({deco_ip}) para despertar la TV...")
+        return True
+    except Exception as e:
+        print(f"⚠️ Respaldo CEC falló: {e}")
+        return False
+
+
 def main() -> None:
     """Función principal de encendido inteligente"""
     parser = argparse.ArgumentParser(description="Encendido inteligente TV TCL")
@@ -133,7 +184,11 @@ def main() -> None:
         except Exception as e:
             print(f"⚠️ Error en ciclo ADB: {e}")
 
-    print("\n⌛ Ciclo completado sin éxito total. Verificá la red.")
+    print("\n⌛ Ciclo directo completado sin éxito. Probando respaldo HDMI-CEC...")
+    if wake_deco_cec():
+        print("✓ Respaldo CEC lanzado: la TV debería despertar cuando el deco encienda.")
+    else:
+        print("⚠️ No se pudo usar el respaldo HDMI-CEC.")
 
 if __name__ == "__main__":
     try:
