@@ -748,6 +748,23 @@ def synthesize_doorbell_voice(text: str) -> Optional[str]:
     use_module: bool = _piper_module_available()
     piper: Optional[str] = None if use_module else _find_piper()
     models: List[str] = _find_voice_models()
+    if not use_module:
+        # El binario bundleado (rhasspy 2023) crashea con es_MX-ald-medium/low
+        # (phoneme "aɪ" multi-codepoint). Probarlo primero costaba ~1 s de
+        # error y recién después caía a otro modelo: priorizar los compatibles
+        # (claude-high/laura/daniela) y dejar ald al final solo como último recurso.
+        def _bin_rank(path: str) -> int:
+            base: str = os.path.basename(path)
+            if "es_MX-ald-" in base:
+                return 3
+            if "claude-high" in base:
+                return 0
+            if "laura-high" in base:
+                return 1
+            if "daniela" in base:
+                return 2
+            return 1
+        models = sorted(models, key=_bin_rank)
     if not models or (not use_module and not piper):
         logger.warning(
             f"[UI] Piper no disponible para sintetizar (module={use_module}, piper={piper}, modelos={len(models)})."
